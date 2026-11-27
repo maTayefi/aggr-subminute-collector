@@ -388,7 +388,8 @@ later scheduled runs continue the bounded cleanup.
   
 ## Resource usage
 - Personal, non-commercial research archive.
-- Runs every 2 hours via GitHub Actions (~12 short runs/day, a few minutes each).
+- GitHub Actions schedules a run every 30 minutes at :07 and :37 UTC
+  (48 scheduled runs per day, subject to scheduler delays or dropped runs).
 - Data is stored in a private Hugging Face dataset, not in this repository.
 - The collector honors upstream Retry-After and uses bounded retries.
 
