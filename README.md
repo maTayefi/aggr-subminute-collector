@@ -90,8 +90,10 @@ Other defaults: `source_finalization_lag_seconds=60`,
   closed. Across rolling refetches, incoming canonical rows replace older rows
   at the same timestamp while absent older rows are preserved.
 - `Accept-Encoding: identity`, streamed `16 MiB` limit, bounded redirects
-  (`20`), `Retry-After` UTC `OverflowError` guards, and body-free decode
-  retries match the desktop client.
+  (`20`), and `Retry-After` UTC `OverflowError` guards match the desktop
+  client. Invalid JSON and invalid UTF-8 retain only a short decode
+  diagnostic across retry backoff, not the failed decoder exception or
+  its input. Exhausted decode retries report that diagnostic as the cause.
 
 ## Development & CLI
 

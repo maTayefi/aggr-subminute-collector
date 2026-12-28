@@ -200,3 +200,81 @@ def test_rejects_oversized_and_compressed_responses(monkeypatch) -> None:
 
 def test_retry_after_overflow_date_falls_back_cleanly() -> None:
     assert aggr_client._retry_after_seconds("Fri, 31 Dec 9999 23:59:59 -0100") == 0.0
+
+
+def test_failed_json_document_is_released_before_retry(monkeypatch) -> None:
+    import weakref
+
+    class TrackedDocument(str):
+        __slots__ = ("__weakref__",)
+
+    invalid = b'{"format":"point","results":['
+    valid = b'{"format":"point","columns":{},"results":[]}'
+    bodies = iter((invalid, valid))
+    documents = []
+    delays = []
+    real_loads = aggr_client.json.loads
+
+    def tracked_loads(text, **kwargs):
+        if text == invalid.decode("ascii"):
+            tracked = TrackedDocument(text)
+            documents.append(weakref.ref(tracked))
+            return real_loads(tracked, **kwargs)
+        return real_loads(text, **kwargs)
+
+    def wait(delay):
+        assert len(documents) == 1
+        assert documents[0]() is None
+        delays.append(delay)
+
+    transport = httpx.MockTransport(
+        lambda request: httpx.Response(200, content=next(bodies))
+    )
+    client = aggr_client.AggrHistoricalClient(max_attempts=2)
+    monkeypatch.setattr(client, "_new_client", lambda: httpx.Client(transport=transport))
+    monkeypatch.setattr(aggr_client.json, "loads", tracked_loads)
+    monkeypatch.setattr(aggr_client.time, "sleep", wait)
+
+    response = client.fetch(
+        policy=BTC_POLICY, from_ms=FROM_MS, to_ms=TO_MS, timeframe_ms=60_000
+    )
+
+    assert response.bars == ()
+    assert delays == [client.initial_backoff_seconds]
+
+
+@pytest.mark.parametrize(
+    ("body", "diagnostic"),
+    [
+        (b'{"format":', "JSON decode failed"),
+        (b"\xff", "UTF-8 decode failed"),
+    ],
+)
+def test_exhausted_decode_retries_chain_only_the_diagnostic(
+    monkeypatch, body, diagnostic
+) -> None:
+    requests = []
+
+    def respond(request):
+        requests.append(request)
+        return httpx.Response(200, content=body)
+
+    transport = httpx.MockTransport(respond)
+    client = aggr_client.AggrHistoricalClient(max_attempts=2)
+    delays = []
+    monkeypatch.setattr(client, "_new_client", lambda: httpx.Client(transport=transport))
+    monkeypatch.setattr(aggr_client.time, "sleep", delays.append)
+
+    with pytest.raises(RuntimeError, match=r"failed after 2 attempt\(s\)") as caught:
+        client.fetch(
+            policy=BTC_POLICY, from_ms=FROM_MS, to_ms=TO_MS, timeframe_ms=60_000
+        )
+
+    assert len(requests) == 2
+    assert delays == [client.initial_backoff_seconds]
+    cause = caught.value.__cause__
+    assert isinstance(cause, aggr_client._RetryableAggrError)
+    assert diagnostic in str(cause)
+    assert cause.__traceback__ is None
+    assert cause.__context__ is None
+    assert cause.__cause__ is None

@@ -478,6 +478,7 @@ class AggrHistoricalClient:
 
         with scope as client:
             for attempt in range(1, self.max_attempts + 1):
+                last_error = None
                 try:
                     with _open_aggr_response(client, url) as response:
                         status = response.status_code
@@ -500,38 +501,40 @@ class AggrHistoricalClient:
                                 object_pairs_hook=_unique_json_object,
                             )
                         except json.JSONDecodeError as exc:
-                            raise _RetryableAggrError(
+                            last_error = _RetryableAggrError(
                                 f"AGGR JSON decode failed for {policy.base}/{interval}: "
                                 f"{exc.msg} (line {exc.lineno}, col {exc.colno})"
-                            ) from None
+                            )
                         except UnicodeDecodeError as exc:
-                            raise _RetryableAggrError(
+                            last_error = _RetryableAggrError(
                                 f"AGGR UTF-8 decode failed for {policy.base}/{interval} "
                                 f"at byte {exc.start}: {exc.reason}"
-                            ) from None
+                            )
                         finally:
                             del body
 
-                        return parse_aggr_historical_payload(
-                            payload,
-                            policy=policy,
-                            from_ms=from_ms,
-                            to_ms=to_ms,
-                            timeframe_ms=interval,
-                        )
-                except (
-                    httpx.TimeoutException,
-                    httpx.TransportError,
-                    _RetryableAggrError,
-                ) as exc:
+                        if last_error is not None:
+                            # This attempt did not decode. No response-owned
+                            # state is needed during the retry wait.
+                            del response
+                        else:
+                            return parse_aggr_historical_payload(
+                                payload,
+                                policy=policy,
+                                from_ms=from_ms,
+                                to_ms=to_ms,
+                                timeframe_ms=interval,
+                            )
+                except (httpx.TransportError, _RetryableAggrError) as exc:
                     last_error = exc
-                    if attempt >= self.max_attempts:
-                        break
-                    exponent = min(attempt - 1, 30)
-                    delay = self.initial_backoff_seconds * (2**exponent)
-                    if isinstance(exc, _RetryableAggrError):
-                        delay = max(delay, exc.retry_after_seconds)
-                    time.sleep(delay)
+
+                if attempt >= self.max_attempts:
+                    break
+                exponent = min(attempt - 1, 30)
+                delay = self.initial_backoff_seconds * (2**exponent)
+                if isinstance(last_error, _RetryableAggrError):
+                    delay = max(delay, last_error.retry_after_seconds)
+                time.sleep(delay)
 
         raise RuntimeError(
             f"AGGR historical GET failed after {self.max_attempts} attempt(s) "
