@@ -2,122 +2,43 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 
-from collector.retention import (
-    archive_object_partition_start_ms,
-    plan_retention_deletions,
-)
+from collector.retention import archive_object_identity, plan_retention_deletions
 
 
-def _ms(year: int, month: int, day: int, hour: int) -> int:
-    return int(
-        datetime(
-            year,
-            month,
-            day,
-            hour,
-            tzinfo=timezone.utc,
-        ).timestamp()
-        * 1000
+def _day_ms(year: int, month: int, day: int) -> int:
+    return int(datetime(year, month, day, tzinfo=timezone.utc).timestamp() * 1_000)
+
+
+def test_identity_and_per_tf_retention_respecting_eligible_lanes() -> None:
+    assert archive_object_identity("ohlc/BTC/5000/2026/08/12.parquet") == (
+        _day_ms(2026, 8, 12),
+        "BTC",
+        5_000,
     )
+    assert archive_object_identity("health/status.json") is None
+    assert archive_object_identity("coverage/BTC/5000/2026/08/12.parquet") is None
 
-
-def test_retention_parses_only_collector_owned_paths() -> None:
-    path = "market_points/BTC/5000/2026/08/12/18.parquet"
-
-    assert archive_object_partition_start_ms(path) == _ms(
-        2026,
-        8,
-        12,
-        18,
-    )
-
-    assert archive_object_partition_start_ms("README.md") is None
-    assert (
-        archive_object_partition_start_ms(
-            "market_points/BTC/60000/2026/08/12/18.parquet"
-        )
-        is None
-    )
-    assert (
-        archive_object_partition_start_ms("coverage/BTC/5000/2026/08/12/18.parquet")
-        is None
-    )
-
-
-def test_retention_deletes_only_complete_expired_hours() -> None:
     files = (
-        "market_points/BTC/5000/2026/08/12/17.parquet",
-        "coverage/BTC/5000/2026/08/12/17.json",
-        "market_points/BTC/5000/2026/08/12/18.parquet",
-        "coverage/BTC/5000/2026/08/12/18.json",
-        "README.md",
+        "ohlc/BTC/5000/2026/08/01.parquet",
+        "coverage/BTC/5000/2026/08/01.json",
+        "ohlc/BTC/60000/2026/08/01.parquet",
+        "coverage/BTC/60000/2026/08/01.json",
+        "ohlc/ETH/5000/2026/08/01.parquet",
+        "coverage/ETH/5000/2026/08/01.json",
+        "health/status.json",
     )
-
-    # Hour 17 ends at 18:00 and expires. Hour 18 still intersects retention.
+    # 5s expires 2026-08-02; 1m stays alive until 2026-08-01 ends? No, cutoff earlier.
+    # Also exclude ETH/5000 (simulating a degraded lane).
     planned = plan_retention_deletions(
         files,
-        cutoff_ms=_ms(2026, 8, 12, 18),
+        cutoff_ms_by_interval={
+            5_000: _day_ms(2026, 8, 2),
+            60_000: _day_ms(2026, 8, 1),
+        },
+        eligible_lanes=(("BTC", 5_000), ("BTC", 60_000)),
+        max_deletions=10,
     )
-
     assert planned == (
-        "coverage/BTC/5000/2026/08/12/17.json",
-        "market_points/BTC/5000/2026/08/12/17.parquet",
+        "coverage/BTC/5000/2026/08/01.json",
+        "ohlc/BTC/5000/2026/08/01.parquet",
     )
-
-
-def test_retention_never_deletes_protected_replacement_paths() -> None:
-    old = "market_points/BTC/5000/2026/08/12/17.parquet"
-
-    planned = plan_retention_deletions(
-        [old],
-        cutoff_ms=_ms(2026, 8, 13, 0),
-        protected_paths=[old],
-    )
-
-    assert planned == ()
-
-
-def test_retention_respects_atomic_commit_deletion_budget_oldest_first() -> None:
-    files = (
-        "market_points/BTC/5000/2026/08/12/19.parquet",
-        "coverage/BTC/5000/2026/08/12/19.json",
-        "market_points/BTC/5000/2026/08/12/17.parquet",
-        "coverage/BTC/5000/2026/08/12/17.json",
-        "market_points/BTC/5000/2026/08/12/18.parquet",
-        "coverage/BTC/5000/2026/08/12/18.json",
-    )
-
-    planned = plan_retention_deletions(
-        files,
-        cutoff_ms=_ms(2026, 8, 13, 0),
-        max_deletions=3,
-    )
-
-    # The odd third operation is left unused rather than splitting hour 18's
-    # manifest/Parquet pair.
-    assert planned == (
-        "coverage/BTC/5000/2026/08/12/17.json",
-        "market_points/BTC/5000/2026/08/12/17.parquet",
-    )
-
-
-def test_retention_zero_deletion_budget_is_valid() -> None:
-    planned = plan_retention_deletions(
-        ["market_points/BTC/5000/2026/08/12/17.parquet"],
-        cutoff_ms=_ms(2026, 8, 13, 0),
-        max_deletions=0,
-    )
-
-    assert planned == ()
-
-
-def test_retention_can_remove_existing_orphan_with_single_budget() -> None:
-    orphan = "coverage/BTC/5000/2026/08/12/17.json"
-
-    planned = plan_retention_deletions(
-        [orphan],
-        cutoff_ms=_ms(2026, 8, 13, 0),
-        max_deletions=1,
-    )
-
-    assert planned == (orphan,)

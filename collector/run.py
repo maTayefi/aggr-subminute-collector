@@ -1,37 +1,41 @@
-# collector/run.py
-"""Rolling BTC/ETH collection preparation and safe publication."""
+"""Multi-timeframe, fault-isolated BTC/ETH Binance OHLC collection and publication."""
 
 from __future__ import annotations
 
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timezone
+import json
+import logging
+import os
 from pathlib import Path
 import shutil
-from collections.abc import Mapping
+import tempfile
+from typing import Any
 
-from collector.aggr_client import (
-    AggrHistoricalClient,
-    AggrHistoricalResponse,
-)
+from collector.aggr_client import AggrHistoricalClient, AggrHistoricalResponse
 from collector.config import CollectorSettings
 from collector.hf_store import HuggingFaceArchiveStore
-from collector.manifest import CoveredRange
-from collector.retention import plan_retention_deletions
+from collector.manifest import TimeRange
 from collector.market_policy import (
-    SOURCE_INTERVAL_MS,
-    MarketPolicy,
-    market_policy_segments,
+    DAY_MS,
+    HEALTH_STATUS_PATH,
+    HEALTH_STATUS_SCHEMA,
+    SUPPORTED_BASES,
+    SUPPORTED_INTERVALS_MS,
+    get_market_policy,
+    normalize_base,
+    timeframe_label,
+    validate_interval_ms,
 )
-from collector.models import CanonicalMarketPoint
-from collector.partition import partition_start_ms_for_point
-from collector.reconcile import (
-    ReconciledHourlyPartition,
-    reconcile_hourly_partition,
-)
+from collector.models import OhlcBar
+from collector.partition import day_start_ms_for_timestamp_s
+from collector.reconcile import ReconciledDailyPartition, reconcile_daily_partition
+from collector.retention import plan_retention_deletions
 
+log = logging.getLogger(__name__)
 _HOUR_MS = 3_600_000
-_HF_COMMIT_OPERATION_LIMIT = 500
-_ARCHIVE_OBJECTS_PER_HOUR = 4  # BTC+ETH, each with Parquet+manifest
+LaneKey = tuple[str, int]
 
 
 @dataclass(frozen=True, slots=True)
@@ -45,151 +49,323 @@ class CollectionWindow:
 
 
 @dataclass(frozen=True, slots=True)
-class PreparedPolicyResponse:
-    """One source response owned by one exact market-policy era."""
-
-    policy: MarketPolicy
+class LaneOutcome:
+    base: str
+    interval_ms: int
     window: CollectionWindow
-    activation_start_ms: int
-    response: AggrHistoricalResponse
+    status: str  # "ok" | "noop_unchanged" | "degraded"
+    request_count: int
+    source_row_count: int
+    unique_bar_count: int
+    exact_duplicates_dropped: int
+    liquidation_only_rows_dropped: int
+    partitions: tuple[ReconciledDailyPartition, ...]
+    newest_observed_ts_s: int | None
+    last_successful_query_end_ms: int | None
+    error: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
 class PreparedCollectionRun:
-    window: CollectionWindow
-    staging_root: Path
     base_revision: str
-    responses: Mapping[str, tuple[PreparedPolicyResponse, ...]]
-    partitions: tuple[ReconciledHourlyPartition, ...]
+    staging_root: Path
+    checked_at_utc: str
+    lanes: tuple[LaneOutcome, ...]
+    prior_health: Mapping[str, Any]
+    retention_cutoffs_ms: Mapping[int, int]
+
+    @property
+    def healthy_lanes(self) -> tuple[LaneOutcome, ...]:
+        return tuple(lane for lane in self.lanes if lane.status != "degraded")
+
+    @property
+    def degraded_lanes(self) -> tuple[LaneOutcome, ...]:
+        return tuple(lane for lane in self.lanes if lane.status == "degraded")
 
 
 @dataclass(frozen=True, slots=True)
 class PlannedCollectionPublication:
-    """Exact additions and retention deletions for one prepared run.
-
-    Creating a plan is read-only with respect to the Hugging Face repository.
-    It may list the immutable base revision, but it never calls create_commit().
-    """
-
     prepared: PreparedCollectionRun
     additions: Mapping[str, Path]
     data_files: tuple[str, ...]
     manifest_files: tuple[str, ...]
     deleted_files: tuple[str, ...]
+    health_updated: bool
+    health_payload: Mapping[str, Any]
 
 
 @dataclass(frozen=True, slots=True)
 class PublishedCollectionRun:
     prepared: PreparedCollectionRun
-    committed_revision: str
+    committed_revision: str | None
+    outcome: str  # "ok" | "noop_unchanged" | "partial_degraded"
     uploaded_data_files: tuple[str, ...]
     uploaded_manifest_files: tuple[str, ...]
     deleted_files: tuple[str, ...]
+    health_updated: bool
+
+
+class PartialCollectionError(RuntimeError):
+    """Healthy lanes were published, but one or more lanes degraded."""
+
+    def __init__(self, message: str, published: PublishedCollectionRun) -> None:
+        super().__init__(message)
+        self.published = published
+
+
+def _iso_ms(timestamp_ms: int | None) -> str | None:
+    if timestamp_ms is None:
+        return None
+    return datetime.fromtimestamp(timestamp_ms / 1_000, tz=timezone.utc).isoformat(
+        timespec="seconds"
+    )
 
 
 def rolling_collection_window(
     settings: CollectorSettings,
     *,
+    interval_ms: int,
     now_utc: datetime | None = None,
 ) -> CollectionWindow:
-    """Return the completed rolling source range under ``[from, to)``."""
-
+    interval = validate_interval_ms(interval_ms)
     now = now_utc or datetime.now(tz=timezone.utc)
-
     if now.tzinfo is None or now.utcoffset() is None:
         raise ValueError("now_utc must be timezone-aware")
-
     now = now.astimezone(timezone.utc)
-
-    now_ms = int(now.timestamp() * 1000)
-    lag_ms = settings.source_finalization_lag_seconds * 1000
-
-    safe_now_ms = now_ms - lag_ms
-    to_ms = safe_now_ms - (safe_now_ms % SOURCE_INTERVAL_MS)
-
-    from_ms = to_ms - settings.rolling_refetch_hours * _HOUR_MS
-
-    if (
-        from_ms <= 0
-        or to_ms <= from_ms
-        or from_ms % SOURCE_INTERVAL_MS != 0
-        or to_ms % SOURCE_INTERVAL_MS != 0
-    ):
-        raise RuntimeError("Could not construct a valid rolling collection window")
-
-    return CollectionWindow(
-        from_ms=from_ms,
-        to_ms=to_ms,
+    safe_now_ms = int(now.timestamp() * 1_000) - (
+        settings.source_finalization_lag_seconds * 1_000
     )
+    to_ms = safe_now_ms - (safe_now_ms % interval)
+    from_ms = to_ms - settings.rolling_refetch_hours_for(interval) * _HOUR_MS
+    if from_ms <= 0 or to_ms <= from_ms or from_ms % interval or to_ms % interval:
+        raise RuntimeError(f"Invalid rolling window for interval_ms={interval}")
+    return CollectionWindow(from_ms=from_ms, to_ms=to_ms)
 
 
-def _intersecting_hour_starts(
+def _intersecting_day_starts(window: CollectionWindow, interval_ms: int) -> tuple[int, ...]:
+    first = window.from_ms - (window.from_ms % DAY_MS)
+    last = window.to_ms - interval_ms
+    last -= last % DAY_MS
+    return tuple(range(first, last + DAY_MS, DAY_MS))
+
+
+def _split_window_chunks(
     window: CollectionWindow,
-) -> tuple[int, ...]:
-    first = window.from_ms - (window.from_ms % _HOUR_MS)
-    last = window.to_ms - SOURCE_INTERVAL_MS
-    last -= last % _HOUR_MS
+    *,
+    max_chunk_hours: int,
+    interval_ms: int,
+) -> tuple[CollectionWindow, ...]:
+    chunk_ms = max_chunk_hours * _HOUR_MS
+    if chunk_ms < interval_ms or chunk_ms % interval_ms != 0:
+        raise ValueError("max_chunk_hours must be aligned to interval_ms")
+    chunks: list[CollectionWindow] = []
+    cursor = window.from_ms
+    while cursor < window.to_ms:
+        end = min(window.to_ms, cursor + chunk_ms)
+        chunks.append(CollectionWindow(from_ms=cursor, to_ms=end))
+        cursor = end
+    return tuple(chunks)
 
-    return tuple(
-        range(
-            first,
-            last + _HOUR_MS,
-            _HOUR_MS,
-        )
-    )
 
-
-def _validate_publication_addition_bound(
-    window: CollectionWindow,
-) -> tuple[int, ...]:
-    """Reject a collection window whose additions alone cannot fit one commit."""
-    hour_starts = _intersecting_hour_starts(window)
-    addition_count = len(hour_starts) * _ARCHIVE_OBJECTS_PER_HOUR
-
-    if addition_count > _HF_COMMIT_OPERATION_LIMIT:
+def _validate_addition_upper_bound(
+    lane_windows: Mapping[LaneKey, CollectionWindow],
+    *,
+    commit_limit: int,
+) -> None:
+    total = 0
+    for (_base, interval_ms), window in lane_windows.items():
+        total += len(_intersecting_day_starts(window, interval_ms)) * 2
+    # Reserve 1 op for health/status.json.
+    if total + 1 > commit_limit:
         raise ValueError(
-            "Collection window intersects "
-            f"{len(hour_starts)} UTC hour partition(s), requiring "
-            f"{addition_count} Parquet/manifest additions for BTC+ETH. "
-            f"One Hugging Face commit permits at most "
-            f"{_HF_COMMIT_OPERATION_LIMIT} operations. Split the manual "
-            "collection range before any AGGR or Hugging Face I/O is attempted."
+            f"Requested lanes can require up to {total + 1} operations "
+            f"(including {HEALTH_STATUS_PATH}), exceeding limit {commit_limit}. "
+            "Split the manual collection window before any network I/O."
         )
 
-    return hour_starts
+
+def _load_prior_health(
+    store: HuggingFaceArchiveStore,
+    *,
+    revision: str,
+) -> dict[str, Any]:
+    obj = store.download_optional(
+        HEALTH_STATUS_PATH,
+        force_download=True,
+        revision=revision,
+    )
+    if obj is None:
+        return {"schema": HEALTH_STATUS_SCHEMA, "lanes": {}}
+    raw = json.loads(obj.local_path.read_text(encoding="utf-8"))
+    if not isinstance(raw, dict) or raw.get("schema") != HEALTH_STATUS_SCHEMA:
+        raise ValueError(f"Unsupported or corrupt health document: {HEALTH_STATUS_PATH}")
+    lanes = raw.get("lanes")
+    if not isinstance(lanes, dict):
+        raise ValueError(f"Invalid lanes map in {HEALTH_STATUS_PATH}")
+    return {"schema": HEALTH_STATUS_SCHEMA, "lanes": dict(lanes)}
 
 
-def _points_by_hour(
-    points: tuple[CanonicalMarketPoint, ...],
-) -> dict[int, tuple[CanonicalMarketPoint, ...]]:
-    grouped: dict[int, list[CanonicalMarketPoint]] = {}
-
-    for point in points:
-        hour_start = partition_start_ms_for_point(point)
-        grouped.setdefault(hour_start, []).append(point)
-
+def _bars_by_day(bars: Iterable[OhlcBar]) -> dict[int, tuple[OhlcBar, ...]]:
+    grouped: dict[int, list[OhlcBar]] = {}
+    for bar in bars:
+        day_ms = day_start_ms_for_timestamp_s(bar.ts_utc_seconds)
+        grouped.setdefault(day_ms, []).append(bar)
     return {
-        hour_start: tuple(
-            sorted(
-                values,
-                key=lambda point: point.key,
-            )
-        )
-        for hour_start, values in grouped.items()
+        day_ms: tuple(sorted(items, key=lambda item: item.ts_utc_seconds))
+        for day_ms, items in grouped.items()
     }
 
 
-def _coverage_for_hour(
+def _query_range_for_day(window: CollectionWindow, day_ms: int) -> tuple[TimeRange, ...]:
+    start = max(window.from_ms, day_ms)
+    end = min(window.to_ms, day_ms + DAY_MS)
+    return (TimeRange(start, end),) if end > start else ()
+
+
+def _write_health_file(staging_root: Path, payload: Mapping[str, Any]) -> Path:
+    target = staging_root / HEALTH_STATUS_PATH
+    target.parent.mkdir(parents=True, exist_ok=True)
+    encoded = (
+        json.dumps(
+            payload,
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+            allow_nan=False,
+        )
+        + "\n"
+    ).encode("utf-8")
+    fd, temp_name = tempfile.mkstemp(
+        prefix=".status.", suffix=".tmp", dir=target.parent
+    )
+    owned = True
+    try:
+        handle = os.fdopen(fd, "wb")
+        owned = False
+        with handle:
+            handle.write(encoded)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temp_name, target)
+    except BaseException as exc:
+        if owned:
+            try:
+                os.close(fd)
+            except OSError as cleanup_err:
+                exc.add_note(f"Could not close health temp fd: {cleanup_err}")
+        try:
+            Path(temp_name).unlink(missing_ok=True)
+        except OSError as cleanup_err:
+            exc.add_note(f"Could not unlink health temp file: {cleanup_err}")
+        raise
+    return target
+
+
+def _build_health_payload(prepared: PreparedCollectionRun) -> dict[str, Any]:
+    lanes_out = dict(prepared.prior_health.get("lanes", {}))
+    for lane in prepared.lanes:
+        key = f"{lane.base}/{lane.interval_ms}"
+        prev = lanes_out.get(key) if isinstance(lanes_out.get(key), dict) else {}
+        newest_ts_ms = (
+            lane.newest_observed_ts_s * 1_000
+            if lane.newest_observed_ts_s is not None
+            else None
+        )
+        if lane.status == "degraded":
+            lanes_out[key] = {
+                "base": lane.base,
+                "timeframe": timeframe_label(lane.interval_ms),
+                "interval_ms": lane.interval_ms,
+                "status": "degraded",
+                "newest_observed_open_utc": prev.get("newest_observed_open_utc"),
+                "last_successful_query_end_utc": prev.get(
+                    "last_successful_query_end_utc"
+                ),
+                "last_error": lane.error,
+                "last_updated_utc": prepared.checked_at_utc,
+            }
+        else:
+            prev_newest = prev.get("newest_observed_open_utc")
+            new_iso = _iso_ms(newest_ts_ms)
+            effective_newest = (
+                max(prev_newest, new_iso)
+                if (prev_newest and new_iso)
+                else (new_iso or prev_newest)
+            )
+            prev_end = prev.get("last_successful_query_end_utc")
+            new_end = _iso_ms(lane.last_successful_query_end_ms)
+            effective_end = (
+                max(prev_end, new_end)
+                if (prev_end and new_end)
+                else (new_end or prev_end)
+            )
+            lanes_out[key] = {
+                "base": lane.base,
+                "timeframe": timeframe_label(lane.interval_ms),
+                "interval_ms": lane.interval_ms,
+                "status": lane.status,
+                "newest_observed_open_utc": effective_newest,
+                "last_successful_query_end_utc": effective_end,
+                "last_error": None,
+                "last_updated_utc": prepared.checked_at_utc,
+            }
+    return {
+        "schema": HEALTH_STATUS_SCHEMA,
+        "updated_at_utc": prepared.checked_at_utc,
+        "lanes": lanes_out,
+    }
+
+
+def _fetch_lane(
+    client: AggrHistoricalClient,
+    settings: CollectorSettings,
+    *,
+    base: str,
+    interval_ms: int,
     window: CollectionWindow,
-    partition_start_ms: int,
-) -> tuple[CoveredRange, ...]:
-    start = max(window.from_ms, partition_start_ms)
-    end = min(window.to_ms, partition_start_ms + _HOUR_MS)
+) -> tuple[tuple[OhlcBar, ...], int, int, int, int]:
+    policy = get_market_policy(base)
+    chunks = _split_window_chunks(
+        window,
+        max_chunk_hours=settings.max_chunk_hours_for(interval_ms),
+        interval_ms=interval_ms,
+    )
+    by_ts: dict[int, OhlcBar] = {}
+    source_rows = 0
+    exact_dups = 0
+    liq_dropped = 0
 
-    if end <= start:
-        return ()
+    with client.poll_session():
+        for chunk in chunks:
+            response = client.fetch(
+                policy=policy,
+                from_ms=chunk.from_ms,
+                to_ms=chunk.to_ms,
+                timeframe_ms=interval_ms,
+            )
+            if not isinstance(response, AggrHistoricalResponse):
+                raise TypeError("AGGR client returned invalid response object")
+            if (
+                response.request_from_ms != chunk.from_ms
+                or response.request_to_ms != chunk.to_ms
+                or response.timeframe_ms != interval_ms
+            ):
+                raise RuntimeError(
+                    f"AGGR response ownership mismatch for {base}/{interval_ms}"
+                )
+            source_rows += response.source_row_count
+            exact_dups += response.exact_duplicates_dropped
+            liq_dropped += response.liquidation_only_rows_dropped
+            for bar in response.bars:
+                prev = by_ts.get(bar.ts_utc_seconds)
+                if prev is not None and prev != bar:
+                    raise ValueError(
+                        f"Conflicting bars across chunks at ts_utc={bar.ts_utc_seconds}"
+                    )
+                by_ts[bar.ts_utc_seconds] = bar
 
-    return (CoveredRange(start, end),)
+    bars = tuple(by_ts[ts] for ts in sorted(by_ts))
+    return bars, len(chunks), source_rows, exact_dups, liq_dropped
 
 
 def prepare_collection_run(
@@ -197,173 +373,148 @@ def prepare_collection_run(
     *,
     client: AggrHistoricalClient,
     store: HuggingFaceArchiveStore,
+    bases: tuple[str, ...] = SUPPORTED_BASES,
+    intervals_ms: tuple[int, ...] = SUPPORTED_INTERVALS_MS,
     now_utc: datetime | None = None,
-    window: CollectionWindow | None = None,
+    window_override: CollectionWindow | None = None,
 ) -> PreparedCollectionRun:
-    """Fetch both bases, then prepare every local object before publication.
+    """Fetch and reconcile all requested ``(base, interval_ms)`` lanes with isolation."""
+    now = now_utc or datetime.now(tz=timezone.utc)
+    if now.tzinfo is None or now.utcoffset() is None:
+        raise ValueError("now_utc must be timezone-aware")
+    now = now.astimezone(timezone.utc)
+    checked_at_iso = now.replace(microsecond=0).isoformat(timespec="seconds")
 
-    No remote upload occurs until:
+    norm_bases = tuple(normalize_base(base) for base in bases)
+    norm_intervals = tuple(validate_interval_ms(iv) for iv in intervals_ms)
+    if not norm_bases or not norm_intervals:
+        raise ValueError("At least one base and one timeframe must be selected")
 
-    1. both BTC and ETH requests succeed;
-    2. both responses pass strict parsing;
-    3. all existing remote manifest/data pairs pass validation;
-    4. all hourly merges complete without conflicts;
-    5. every local Parquet and manifest is written successfully.
+    lane_windows: dict[LaneKey, CollectionWindow] = {}
+    retention_cutoffs: dict[int, int] = {}
+    for interval_ms in norm_intervals:
+        frontier_window = rolling_collection_window(
+            settings, interval_ms=interval_ms, now_utc=now
+        )
+        retention_cutoffs[interval_ms] = (
+            frontier_window.to_ms - settings.retention_days_for(interval_ms) * DAY_MS
+        )
+        if window_override is not None:
+            if (
+                window_override.from_ms <= 0
+                or window_override.to_ms <= window_override.from_ms
+                or window_override.from_ms % interval_ms != 0
+                or window_override.to_ms % interval_ms != 0
+            ):
+                raise ValueError(
+                    f"Manual window must be positive, non-empty, and aligned to "
+                    f"{interval_ms}ms"
+                )
+            lane_window = window_override
+        else:
+            lane_window = frontier_window
+        for base in norm_bases:
+            lane_windows[(base, interval_ms)] = lane_window
 
-    ``window`` always uses the collector's internal half-open millisecond
-    contract. CLI inclusive user ranges are translated once before this layer.
-    """
-
-    actual_window = window or rolling_collection_window(
-        settings,
-        now_utc=now_utc,
+    _validate_addition_upper_bound(
+        lane_windows, commit_limit=settings.hf_commit_operation_limit
     )
 
-    if not isinstance(actual_window, CollectionWindow):
-        raise TypeError("window must be CollectionWindow or None")
-
-    if (
-        actual_window.from_ms <= 0
-        or actual_window.to_ms <= actual_window.from_ms
-        or actual_window.from_ms % SOURCE_INTERVAL_MS != 0
-        or actual_window.to_ms % SOURCE_INTERVAL_MS != 0
-    ):
-        raise ValueError(
-            "Collection window must be a positive, non-empty, five-second "
-            "aligned internal [from, to) range"
-        )
-
-    bases = ("BTC", "ETH")
-
-    # The number of additions is known entirely from the requested UTC-hour
-    # intersections. Reject impossible manual windows before AGGR fetching,
-    # Hugging Face revision discovery, downloads, reconciliation, or local
-    # Parquet generation.
-    hour_starts = _validate_publication_addition_bound(actual_window)
-    _ = hour_starts
-
-    # Split source requests at every deliberate UTC-hour policy boundary.
-    # This prevents one response and one hourly partition from mixing rows
-    # produced under different requested market universes.
-    responses: dict[str, tuple[PreparedPolicyResponse, ...]] = {}
-
-    for base in bases:
-        prepared_responses: list[PreparedPolicyResponse] = []
-
-        for segment in market_policy_segments(
-            base,
-            from_ms=actual_window.from_ms,
-            to_ms=actual_window.to_ms,
-        ):
-            segment_window = CollectionWindow(
-                from_ms=segment.start_ms,
-                to_ms=segment.end_ms,
-            )
-
-            response = client.fetch(
-                policy=segment.policy,
-                from_ms=segment_window.from_ms,
-                to_ms=segment_window.to_ms,
-                timeframe_ms=SOURCE_INTERVAL_MS,
-            )
-
-            if not isinstance(response, AggrHistoricalResponse):
-                raise TypeError(
-                    "AGGR client returned an invalid response object for "
-                    f"{base}: {type(response).__name__}"
-                )
-
-            if int(response.request_from_ms) != int(segment_window.from_ms) or int(
-                response.request_to_ms
-            ) != int(segment_window.to_ms):
-                raise RuntimeError(
-                    f"AGGR response ownership mismatch for {base}: "
-                    f"requested=[{segment_window.from_ms}, "
-                    f"{segment_window.to_ms}), response=["
-                    f"{response.request_from_ms}, "
-                    f"{response.request_to_ms})."
-                )
-
-            prepared_responses.append(
-                PreparedPolicyResponse(
-                    policy=segment.policy,
-                    window=segment_window,
-                    activation_start_ms=segment.activation_start_ms,
-                    response=response,
-                )
-            )
-
-        if not prepared_responses:
-            raise RuntimeError(
-                f"No market-policy request segment was produced for {base}"
-            )
-
-        responses[base] = tuple(prepared_responses)
-
-    # Every remote object used for reconciliation must come from one immutable
-    # repository snapshot. The same SHA becomes create_commit(parent_commit=...).
-    #
-    # Capture it only after both source fetches succeed, but before any remote
-    # manifest/data object is downloaded.
     base_revision = store.current_revision()
+    prior_health = _load_prior_health(store, revision=base_revision)
 
     staging_root = settings.resolved_work_dir / "staging" / "current"
-
     shutil.rmtree(staging_root, ignore_errors=True)
     staging_root.mkdir(parents=True, exist_ok=True)
 
-    prepared: list[ReconciledHourlyPartition] = []
-
-    try:
-        for base in bases:
-            for prepared_response in responses[base]:
-                policy = prepared_response.policy
-                segment_window = prepared_response.window
-                response = prepared_response.response
-
-                grouped = _points_by_hour(response.points)
-
-                for partition_start_ms in _intersecting_hour_starts(segment_window):
-                    prepared.append(
-                        reconcile_hourly_partition(
+    outcomes: list[LaneOutcome] = []
+    for base in norm_bases:
+        policy = get_market_policy(base)
+        for interval_ms in norm_intervals:
+            window = lane_windows[(base, interval_ms)]
+            lane_staging = staging_root / f"{base}_{interval_ms}"
+            try:
+                bars, req_count, src_rows, exact_dups, liq_dropped = _fetch_lane(
+                    client,
+                    settings,
+                    base=base,
+                    interval_ms=interval_ms,
+                    window=window,
+                )
+                grouped = _bars_by_day(bars)
+                partitions: list[ReconciledDailyPartition] = []
+                for day_ms in _intersecting_day_starts(window, interval_ms):
+                    partitions.append(
+                        reconcile_daily_partition(
                             store,
-                            staging_root,
+                            lane_staging,
                             policy=policy,
-                            partition_start_ms=partition_start_ms,
-                            incoming_points=grouped.get(
-                                partition_start_ms,
-                                (),
-                            ),
-                            fetched_covered_ranges=_coverage_for_hour(
-                                segment_window,
-                                partition_start_ms,
-                            ),
+                            interval_ms=interval_ms,
+                            partition_start_ms=day_ms,
+                            incoming_bars=grouped.get(day_ms, ()),
+                            fetched_query_ranges=_query_range_for_day(window, day_ms),
                             remote_revision=base_revision,
-                            allow_policy_era_replacement=(
-                                prepared_response.activation_start_ms > 0
-                                and partition_start_ms
-                                >= prepared_response.activation_start_ms
-                            ),
                         )
                     )
-
-    except BaseException:
-        shutil.rmtree(staging_root, ignore_errors=True)
-        raise
-
-    prepared.sort(
-        key=lambda item: (
-            item.partition.partition_start_ms,
-            item.partition.base,
-        )
-    )
+                newest_candidates = [
+                    p.newest_observed_ts_s
+                    for p in partitions
+                    if p.newest_observed_ts_s is not None
+                ]
+                any_changed = any(
+                    p.parquet_changed or p.manifest_changed for p in partitions
+                )
+                outcomes.append(
+                    LaneOutcome(
+                        base=base,
+                        interval_ms=interval_ms,
+                        window=window,
+                        status="ok" if any_changed else "noop_unchanged",
+                        request_count=req_count,
+                        source_row_count=src_rows,
+                        unique_bar_count=len(bars),
+                        exact_duplicates_dropped=exact_dups,
+                        liquidation_only_rows_dropped=liq_dropped,
+                        partitions=tuple(partitions),
+                        newest_observed_ts_s=(
+                            max(newest_candidates) if newest_candidates else None
+                        ),
+                        last_successful_query_end_ms=window.to_ms,
+                    )
+                )
+            except Exception as exc:  # noqa: BLE001
+                shutil.rmtree(lane_staging, ignore_errors=True)
+                error_text = f"{type(exc).__name__}: {exc}"
+                log.exception(
+                    "Lane %s/%s degraded; continuing remaining lanes",
+                    base,
+                    timeframe_label(interval_ms),
+                )
+                outcomes.append(
+                    LaneOutcome(
+                        base=base,
+                        interval_ms=interval_ms,
+                        window=window,
+                        status="degraded",
+                        request_count=0,
+                        source_row_count=0,
+                        unique_bar_count=0,
+                        exact_duplicates_dropped=0,
+                        liquidation_only_rows_dropped=0,
+                        partitions=(),
+                        newest_observed_ts_s=None,
+                        last_successful_query_end_ms=None,
+                        error=error_text,
+                    )
+                )
 
     return PreparedCollectionRun(
-        window=actual_window,
-        staging_root=staging_root,
         base_revision=base_revision,
-        responses=responses,
-        partitions=tuple(prepared),
+        staging_root=staging_root,
+        checked_at_utc=checked_at_iso,
+        lanes=tuple(outcomes),
+        prior_health=prior_health,
+        retention_cutoffs_ms=retention_cutoffs,
     )
 
 
@@ -371,131 +522,127 @@ def plan_collection_publication(
     store: HuggingFaceArchiveStore,
     prepared: PreparedCollectionRun,
 ) -> PlannedCollectionPublication:
-    """Build the exact atomic mutation plan without publishing it."""
-
+    """Build one read-only atomic commit plan for all healthy changed objects."""
     additions: dict[str, Path] = {}
     data_paths: list[str] = []
     manifest_paths: list[str] = []
 
-    for item in prepared.partitions:
-        data_path = item.partition.data_file
-        manifest_path = item.manifest_local_path.relative_to(
-            prepared.staging_root
-        ).as_posix()
+    for lane in prepared.healthy_lanes:
+        for part in lane.partitions:
+            if part.parquet_changed:
+                if part.data_local_path is None:
+                    raise RuntimeError(f"Missing staged Parquet for {part.data_file}")
+                additions[part.data_file] = part.data_local_path
+                data_paths.append(part.data_file)
+            if part.manifest_changed:
+                if part.manifest_local_path is None:
+                    raise RuntimeError(
+                        f"Missing staged manifest for {part.manifest_file}"
+                    )
+                additions[part.manifest_file] = part.manifest_local_path
+                manifest_paths.append(part.manifest_file)
 
-        if data_path in additions or manifest_path in additions:
-            raise RuntimeError(
-                "Prepared collection contains duplicate repository paths"
-            )
-
-        additions[data_path] = item.partition.local_path
-        additions[manifest_path] = item.manifest_local_path
-
-        data_paths.append(data_path)
-        manifest_paths.append(manifest_path)
-
-    repository_files = store.list_files(
-        revision=prepared.base_revision,
+    repository_files = store.list_files(revision=prepared.base_revision)
+    eligible_lanes = tuple(
+        (lane.base, lane.interval_ms) for lane in prepared.healthy_lanes
     )
-
-    retention_cutoff_ms = (
-        prepared.window.to_ms - store.settings.retention_days * 86_400_000
-    )
-
-    addition_count = len(additions)
-
-    if addition_count > _HF_COMMIT_OPERATION_LIMIT:
-        raise ValueError(
-            "Prepared collection additions alone exceed the "
-            f"{_HF_COMMIT_OPERATION_LIMIT}-operation Hugging Face commit "
-            "limit. Split the manual collection window."
-        )
-
-    deletion_budget = _HF_COMMIT_OPERATION_LIMIT - addition_count
-
+    commit_limit = int(getattr(store.settings, "hf_commit_operation_limit", 500))
+    # Always reserve 1 operation for health/status.json so retention-only or
+    # degraded-recovery commits can never exceed commit_limit.
+    del_budget = max(0, commit_limit - len(additions) - 1)
     deletions = plan_retention_deletions(
         repository_files,
-        cutoff_ms=retention_cutoff_ms,
-        protected_paths=additions,
-        max_deletions=deletion_budget,
+        cutoff_ms_by_interval=prepared.retention_cutoffs_ms,
+        eligible_lanes=eligible_lanes,
+        protected_paths=(*additions, HEALTH_STATUS_PATH),
+        max_deletions=del_budget,
     )
 
-    operation_count = addition_count + len(deletions)
-    if operation_count <= 0:
-        raise RuntimeError("Prepared collection publication plan is empty")
+    prior_lanes = prepared.prior_health.get("lanes", {})
+    lane_status_changed = any(
+        isinstance(prior_lanes.get(f"{lane.base}/{lane.interval_ms}"), dict)
+        and prior_lanes[f"{lane.base}/{lane.interval_ms}"].get("status") == "degraded"
+        and lane.status != "degraded"
+        for lane in prepared.lanes
+    )
+    health_payload = _build_health_payload(prepared)
+    health_updated = bool(
+        additions or deletions or prepared.degraded_lanes or lane_status_changed
+    )
+    if health_updated:
+        health_path = _write_health_file(prepared.staging_root, health_payload)
+        additions[HEALTH_STATUS_PATH] = health_path
 
-    if operation_count > _HF_COMMIT_OPERATION_LIMIT:
+    if len(additions) + len(deletions) > commit_limit:
         raise RuntimeError(
-            "Prepared collection exceeded the "
-            f"{_HF_COMMIT_OPERATION_LIMIT}-operation Hugging Face commit "
-            "limit after bounded retention planning."
+            f"Publication exceeds commit operation limit {commit_limit}"
         )
 
     return PlannedCollectionPublication(
         prepared=prepared,
-        additions=dict(additions),
+        additions=additions,
         data_files=tuple(sorted(data_paths)),
         manifest_files=tuple(sorted(manifest_paths)),
         deleted_files=tuple(sorted(deletions)),
+        health_updated=health_updated,
+        health_payload=health_payload,
     )
 
 
 def publish_collection_run(
     store: HuggingFaceArchiveStore,
     prepared: PreparedCollectionRun,
+    *,
+    plan: PlannedCollectionPublication | None = None,
 ) -> PublishedCollectionRun:
-    """Publish data, manifests, and retention deletions in one HF commit."""
+    """Publish changed healthy lanes + retention + health in one HF commit."""
+    if not prepared.healthy_lanes:
+        details = "; ".join(
+            f"{lane.base}/{timeframe_label(lane.interval_ms)}: {lane.error}"
+            for lane in prepared.degraded_lanes
+        )
+        raise RuntimeError(f"All collection lanes failed; no commit made: {details}")
 
-    plan = plan_collection_publication(
-        store,
-        prepared,
+    actual_plan = plan or plan_collection_publication(store, prepared)
+    if not actual_plan.additions and not actual_plan.deleted_files:
+        return PublishedCollectionRun(
+            prepared=prepared,
+            committed_revision=None,
+            outcome="noop_unchanged",
+            uploaded_data_files=(),
+            uploaded_manifest_files=(),
+            deleted_files=(),
+            health_updated=False,
+        )
+
+    lane_tags = ",".join(
+        f"{lane.base}:{timeframe_label(lane.interval_ms)}={lane.status}"
+        for lane in prepared.lanes
     )
-
     committed = store.commit_atomic(
-        dict(plan.additions),
-        plan.deleted_files,
+        dict(actual_plan.additions),
+        actual_plan.deleted_files,
         parent_revision=prepared.base_revision,
-        commit_message=(
-            "collector: publish BTC/ETH five-second archive "
-            f"[{prepared.window.from_ms}, {prepared.window.to_ms})"
-        ),
+        commit_message=f"collector: publish Binance OHLC ({lane_tags})",
     )
-
-    return PublishedCollectionRun(
+    outcome = "partial_degraded" if prepared.degraded_lanes else "ok"
+    published = PublishedCollectionRun(
         prepared=prepared,
         committed_revision=committed.committed_revision,
-        uploaded_data_files=plan.data_files,
-        uploaded_manifest_files=plan.manifest_files,
+        outcome=outcome,
+        uploaded_data_files=actual_plan.data_files,
+        uploaded_manifest_files=actual_plan.manifest_files,
         deleted_files=committed.deleted_paths,
+        health_updated=actual_plan.health_updated,
     )
-
-
-def run_collection(
-    settings: CollectorSettings,
-    *,
-    client: AggrHistoricalClient | None = None,
-    store: HuggingFaceArchiveStore | None = None,
-    now_utc: datetime | None = None,
-    window: CollectionWindow | None = None,
-) -> PublishedCollectionRun:
-    """Run one complete rolling or explicit collection publication."""
-
-    actual_client = client or AggrHistoricalClient(
-        timeout_seconds=settings.request_timeout_seconds,
-        max_attempts=settings.request_max_attempts,
-        initial_backoff_seconds=(settings.request_initial_backoff_seconds),
-    )
-    actual_store = store or HuggingFaceArchiveStore(settings)
-
-    prepared = prepare_collection_run(
-        settings,
-        client=actual_client,
-        store=actual_store,
-        now_utc=now_utc,
-        window=window,
-    )
-
-    return publish_collection_run(
-        actual_store,
-        prepared,
-    )
+    if prepared.degraded_lanes:
+        failed = "; ".join(
+            f"{lane.base}/{timeframe_label(lane.interval_ms)}: {lane.error}"
+            for lane in prepared.degraded_lanes
+        )
+        raise PartialCollectionError(
+            f"Published healthy lanes to {committed.committed_revision}, "
+            f"but degraded lane(s) remain: {failed}",
+            published,
+        )
+    return published

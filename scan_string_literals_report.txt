@@ -1,6 +1,6 @@
 SCAN STRING LITERALS REPORT
 ================================================================================
-Generated: 2026-11-08T20:20:54
+Generated: 2026-12-28T13:30:03
 Root: C:\aggr-subminute-collector
 AI copy mode: False
 Chars filter: None

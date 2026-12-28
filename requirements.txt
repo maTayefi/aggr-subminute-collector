@@ -1,6 +1,5 @@
 # HTTP
 httpx>=0.28
-tenacity>=9.0
 
 # Validation / configuration
 pydantic>=2.11
@@ -8,9 +7,7 @@ pydantic-settings>=2.10
 python-dotenv>=1.0
 
 # Data
-pandas>=2.3
 pyarrow>=22
-orjson>=3.11
 
 # Remote private Dataset repository
 # The collector's transport retry handling targets the HTTPX-based v1 SDK.

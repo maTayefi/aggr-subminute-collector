@@ -30,7 +30,7 @@ from pathlib import Path
 REPO = "maTayefi/aggr-subminute-collector"
 WORKFLOW_FILE = "collect.yml"
 REF = "main"
-DISPATCH_INPUTS = {"mode": "collect"}  # workflow default is dry-run; must override
+DISPATCH_INPUTS = {"mode": "collect", "timeframe": "all"}
 
 STALE_AFTER_MINUTES = 120
 DISPATCH_COOLDOWN_MINUTES = 60

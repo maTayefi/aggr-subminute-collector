@@ -124,9 +124,12 @@ def _hf_retry_after_seconds(exc: BaseException) -> float:
         if retry_at.tzinfo is None or retry_at.utcoffset() is None:
             retry_at = retry_at.replace(tzinfo=timezone.utc)
 
-        delay = (
-            retry_at.astimezone(timezone.utc) - datetime.now(timezone.utc)
-        ).total_seconds()
+        try:
+            retry_at_utc = retry_at.astimezone(timezone.utc)
+        except OverflowError:
+            continue
+
+        delay = (retry_at_utc - datetime.now(timezone.utc)).total_seconds()
 
         if math.isfinite(delay):
             longest = max(longest, delay, 0.0)
@@ -627,10 +630,11 @@ class HuggingFaceArchiveStore:
         if operation_count <= 0:
             raise ValueError("Atomic commit contains no operations")
 
-        if operation_count > 500:
+        limit = int(getattr(self.settings, "hf_commit_operation_limit", 500))
+        if operation_count > limit:
             raise ValueError(
-                "One collector atomic commit may contain at most 500 explicit "
-                "add/delete operations"
+                f"One collector atomic commit may contain at most {limit} "
+                "explicit add/delete operations"
             )
 
         expected: dict[str, tuple[int, str]] = {

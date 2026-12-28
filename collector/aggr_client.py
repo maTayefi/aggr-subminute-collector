@@ -1,53 +1,45 @@
-# collector\aggr_client.py
-"""Strict client for the aggr.trade five-second historical GET endpoint."""
+"""Strict streaming Binance OHLC client for multi-timeframe aggr.trade GETs."""
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+from contextlib import closing, contextmanager, nullcontext
 from dataclasses import dataclass
-from decimal import Decimal, InvalidOperation
-import json
-import time
-import math
-from typing import Any
-from collections.abc import Iterable
-from urllib.parse import quote
-from email.utils import parsedate_to_datetime
 from datetime import datetime, timezone
+from decimal import Decimal, InvalidOperation
+from email.utils import parsedate_to_datetime
+import json
+import math
+import time
+from typing import Any
+from urllib.parse import quote
 
 import httpx
 
-from collector.market_policy import (
-    COLLECTOR_SCHEMA_VERSION,
-    SOURCE_INTERVAL_MS,
-    MarketPolicy,
-)
+from collector.market_policy import MarketPolicy, validate_interval_ms
 from collector.models import (
-    CanonicalMarketPoint,
+    OhlcBar,
     nonnegative_count,
     nonnegative_float,
-    points_identical,
-    validate_nullable_ohlc,
+    validate_positive_ohlc,
 )
 
 AGGR_HISTORICAL_BASE_URL = "https://api.aggr.trade/historical"
 
-# 429 and 5xx are handled separately. Keep this aligned with the desktop
-# consumer (di_profile/aggr_price.py) and collector/hf_store.py.
-_RETRYABLE_HTTP_STATUS_CODES = frozenset({408, 425})
+_RETRYABLE_HTTP_STATUSES = frozenset({408, 425, 429})
+_MAX_AGGR_REDIRECTS = 20
+_MAX_AGGR_INTEGER = (1 << 63) - 1
+_DEFAULT_MAX_RESPONSE_BYTES = 16 * 1024 * 1024
 
-_REQUIRED_COLUMNS = {
-    "time",
-    "cbuy",
-    "close",
-    "csell",
-    "high",
-    "lbuy",
-    "low",
-    "lsell",
-    "market",
-    "open",
-    "vbuy",
-    "vsell",
+_REQUIRED_OHLC_COLUMNS = frozenset({"time", "market", "open", "high", "low", "close"})
+_LIQ_CHECK_COLUMNS = frozenset({"cbuy", "csell", "vbuy", "vsell", "lbuy", "lsell"})
+
+_AGGR_HEADERS = {
+    "Accept": "application/json, */*",
+    "Accept-Encoding": "identity",
+    "Origin": "https://charts.aggr.trade",
+    "Referer": "https://charts.aggr.trade/",
+    "User-Agent": "Mozilla/5.0 (compatible; binance-ohlc-collector/1.0)",
 }
 
 
@@ -55,86 +47,89 @@ def _strict_integer(
     name: str,
     value: Any,
     *,
-    positive: bool = False,
-    nonnegative: bool = False,
+    minimum: int = 0,
 ) -> int:
-    """Parse an exact integer without truncating floats or decimal strings."""
-
     if isinstance(value, bool):
         raise ValueError(f"{name} must be an integer, not bool")
-
-    if isinstance(value, int):
-        output = value
+    if isinstance(value, (int, Decimal)):
+        numeric = value
     elif isinstance(value, str):
-        text = value.strip()
-
-        if not text or not text.isdigit():
-            raise ValueError(f"{name} must be an integer; got {value!r}")
-
-        output = int(text)
+        try:
+            numeric = Decimal(value.strip())
+        except InvalidOperation as exc:
+            raise ValueError(f"{name} must be an exact integer; got {value!r}") from exc
     else:
-        raise ValueError(f"{name} must be an integer; got {value!r}")
+        raise ValueError(f"{name} must be an exact integer; got {value!r}")
 
-    if positive and output <= 0:
-        raise ValueError(f"{name} must be > 0; got {output}")
-
-    if nonnegative and output < 0:
-        raise ValueError(f"{name} must be >= 0; got {output}")
-
-    return output
-
-
-@dataclass(frozen=True, slots=True)
-class AggrHistoricalResponse:
-    points: tuple[CanonicalMarketPoint, ...]
-    exact_duplicates_dropped: int
-    source_row_count: int
-    request_from_ms: int
-    request_to_ms: int
-
-    @property
-    def unique_row_count(self) -> int:
-        return len(self.points)
+    if isinstance(numeric, Decimal) and not numeric.is_finite():
+        raise ValueError(f"{name} must be an exact integer; got {value!r}")
+    if numeric < minimum:
+        raise ValueError(f"{name} must be >= {minimum}; got {numeric}")
+    if numeric > _MAX_AGGR_INTEGER:
+        raise ValueError(f"{name} exceeds signed 64-bit integer limit")
+    if isinstance(numeric, Decimal) and numeric != numeric.to_integral_value():
+        raise ValueError(f"{name} must be an exact integer; got {value!r}")
+    return int(numeric)
 
 
-def _strict_ms_boundary(
-    name: str,
-    value: Any,
-    *,
-    interval_ms: int,
-) -> int:
-    """Validate one exact UNIX-millisecond integer boundary.
-
-    Do not silently truncate values such as ``12345.9`` to ``12345``. Source
-    request ownership and hourly partition coverage depend on exact boundaries.
-    """
-
-    if isinstance(value, bool):
-        raise ValueError(f"{name} must be an integer timestamp, not bool")
-
-    if isinstance(value, int):
-        output = value
-    elif isinstance(value, str):
-        text = value.strip()
-
-        if not text or not text.isdigit():
-            raise ValueError(
-                f"{name} must be a UNIX millisecond integer; got {value!r}"
-            )
-
-        output = int(text)
-    else:
-        raise ValueError(f"{name} must be a UNIX millisecond integer; got {value!r}")
-
-    if output <= 0:
-        raise ValueError(f"{name} must be positive; got {output}")
-
+def _strict_ms_boundary(name: str, value: Any, *, interval_ms: int) -> int:
+    output = _strict_integer(name, value, minimum=1)
     if output % interval_ms != 0:
         raise ValueError(
             f"{name} must align to {interval_ms} milliseconds; got {output}"
         )
-
     return output
+
+
+def _reject_json_constant(value: str) -> None:
+    raise ValueError(f"AGGR JSON contains non-finite constant: {value}")
+
+
+def _unique_json_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"AGGR JSON contains duplicate key: {key!r}")
+        result[key] = value
+    return result
+
+
+def _retry_after_seconds(value: Any) -> float:
+    text = str(value or "").strip()
+    if not text:
+        return 0.0
+    try:
+        numeric = float(text)
+    except ValueError:
+        numeric = None
+    if numeric is not None:
+        return max(0.0, numeric) if math.isfinite(numeric) else 0.0
+    try:
+        retry_at = parsedate_to_datetime(text)
+    except (TypeError, ValueError, OverflowError):
+        return 0.0
+    if retry_at.tzinfo is None or retry_at.utcoffset() is None:
+        retry_at = retry_at.replace(tzinfo=timezone.utc)
+    try:
+        retry_at_utc = retry_at.astimezone(timezone.utc)
+    except OverflowError:
+        return 0.0
+    return max(0.0, (retry_at_utc - datetime.now(tz=timezone.utc)).total_seconds())
+
+
+@dataclass(frozen=True, slots=True)
+class AggrHistoricalResponse:
+    bars: tuple[OhlcBar, ...]
+    exact_duplicates_dropped: int
+    liquidation_only_rows_dropped: int
+    source_row_count: int
+    request_from_ms: int
+    request_to_ms: int
+    timeframe_ms: int
+
+    @property
+    def unique_bar_count(self) -> int:
+        return len(self.bars)
 
 
 def build_historical_url(
@@ -142,100 +137,50 @@ def build_historical_url(
     from_ms: int,
     to_ms: int,
     timeframe_ms: int,
-    markets: Iterable[str],
+    market: str,
     base_url: str = AGGR_HISTORICAL_BASE_URL,
 ) -> str:
-    interval = _strict_integer(
-        "timeframe_ms",
-        timeframe_ms,
-        positive=True,
-    )
-
-    if interval != SOURCE_INTERVAL_MS:
-        raise ValueError(
-            f"Collector version 1 requires timeframe_ms={SOURCE_INTERVAL_MS}"
-        )
-
-    start = _strict_ms_boundary(
-        "from_ms",
-        from_ms,
-        interval_ms=interval,
-    )
-    end = _strict_ms_boundary(
-        "to_ms",
-        to_ms,
-        interval_ms=interval,
-    )
-
+    interval = validate_interval_ms(timeframe_ms)
+    start = _strict_ms_boundary("from_ms", from_ms, interval_ms=interval)
+    end = _strict_ms_boundary("to_ms", to_ms, interval_ms=interval)
     if end <= start:
         raise ValueError(
             "to_ms must be greater than from_ms under [from, to) semantics"
         )
-
-    normalized_markets = [
-        str(market or "").strip() for market in markets if str(market or "").strip()
-    ]
-
-    if not normalized_markets:
-        raise ValueError("At least one market is required")
-
-    if len(normalized_markets) != len(set(normalized_markets)):
-        raise ValueError("Historical request contains duplicate market names")
-
-    encoded_markets = quote(
-        "+".join(normalized_markets),
-        safe="",
+    cleaned = str(market or "").strip()
+    if not cleaned:
+        raise ValueError("market must be non-empty")
+    return (
+        f"{str(base_url).rstrip('/')}/{start}/{end}/{interval}/"
+        f"{quote(cleaned, safe='')}"
     )
-
-    return f"{str(base_url).rstrip('/')}/" f"{start}/{end}/{interval}/{encoded_markets}"
 
 
 def _column_map(payload: dict[str, Any]) -> dict[str, int]:
     columns = payload.get("columns")
-
     if not isinstance(columns, dict):
         raise ValueError("AGGR response columns must be an object")
-
-    missing = sorted(_REQUIRED_COLUMNS - set(columns))
+    missing = sorted(_REQUIRED_OHLC_COLUMNS - set(columns))
     if missing:
         raise ValueError(f"AGGR response is missing required columns: {missing}")
 
     output: dict[str, int] = {}
-
-    for name in _REQUIRED_COLUMNS:
-        raw_index = columns.get(name)
-
-        try:
-            index = _strict_integer(
-                f"AGGR column index for {name!r}",
-                raw_index,
-                nonnegative=True,
+    for name in sorted(columns):
+        if name in _REQUIRED_OHLC_COLUMNS or name in _LIQ_CHECK_COLUMNS:
+            output[name] = _strict_integer(
+                f"AGGR column index for {name!r}", columns[name], minimum=0
             )
-        except ValueError as exc:
-            raise ValueError(
-                f"AGGR column index for {name!r} is invalid: " f"{raw_index!r}"
-            ) from exc
-
-        output[name] = index
-
     if len(set(output.values())) != len(output):
         raise ValueError(
-            "AGGR response maps multiple required fields to the same index"
+            "AGGR response maps multiple recognized fields to the same index"
         )
-
     return output
 
 
-def _row_value(
-    row: list[Any],
-    columns: dict[str, int],
-    name: str,
-) -> Any:
+def _row_value(row: list[Any], columns: dict[str, int], name: str) -> Any:
     index = columns[name]
-
     if index >= len(row):
         raise ValueError(f"AGGR row has no value for column {name!r} at index {index}")
-
     return row[index]
 
 
@@ -247,123 +192,57 @@ def _timestamp_seconds(
     to_ms: int,
     interval_ms: int,
 ) -> int:
-    if isinstance(raw, bool):
-        raise ValueError(f"AGGR row {row_number}: time must be numeric, not bool")
-
-    if isinstance(raw, int):
-        timestamp = raw
-    elif isinstance(raw, Decimal):
-        if not raw.is_finite() or raw != raw.to_integral_value():
-            raise ValueError(f"AGGR row {row_number}: time must be whole UNIX seconds")
-        timestamp = int(raw)
-    elif isinstance(raw, str):
-        try:
-            numeric = Decimal(raw.strip())
-        except InvalidOperation as exc:
-            raise ValueError(f"AGGR row {row_number}: invalid time {raw!r}") from exc
-
-        if not numeric.is_finite() or numeric != numeric.to_integral_value():
-            raise ValueError(f"AGGR row {row_number}: time must be whole UNIX seconds")
-
-        timestamp = int(numeric)
-    else:
+    timestamp = _strict_integer(f"AGGR row {row_number} time", raw, minimum=1)
+    interval_s = interval_ms // 1_000
+    if timestamp % interval_s != 0:
         raise ValueError(
-            f"AGGR row {row_number}: time must be an exact integer or "
-            f"decimal string; got {raw!r}"
+            f"AGGR row {row_number}: time {timestamp} is not aligned to {interval_s}s"
         )
-    interval_seconds = interval_ms // 1000
-
-    if timestamp % interval_seconds != 0:
-        raise ValueError(
-            f"AGGR row {row_number}: time {timestamp} is not aligned to "
-            f"{interval_seconds} seconds"
-        )
-
-    timestamp_ms = timestamp * 1000
-
+    timestamp_ms = timestamp * 1_000
     if timestamp_ms < from_ms or timestamp_ms >= to_ms:
         raise ValueError(
             f"AGGR row {row_number}: time {timestamp} is outside requested "
             f"[{from_ms}, {to_ms}) millisecond range"
         )
-
     return timestamp
 
 
-def _flow_fields(
+def _validate_liquidation_only_row(
     row: list[Any],
     columns: dict[str, int],
     *,
     context: str,
-) -> tuple[int, int, float, float, float | None, float | None]:
-    raw_cbuy = _row_value(row, columns, "cbuy")
-    raw_csell = _row_value(row, columns, "csell")
-    raw_vbuy = _row_value(row, columns, "vbuy")
-    raw_vsell = _row_value(row, columns, "vsell")
-    raw_lbuy = _row_value(row, columns, "lbuy")
-    raw_lsell = _row_value(row, columns, "lsell")
-
-    trade_fields = (raw_cbuy, raw_csell, raw_vbuy, raw_vsell)
-    trade_null_count = sum(value is None for value in trade_fields)
-
-    if trade_null_count == 4:
-        # Influx can emit a liquidation-only bucket where trade fields were not
-        # written. Liquidation activity is separate from ordinary CVD, so its
-        # buy/sell trade flow is a known zero for this row.
-        if raw_lbuy is None and raw_lsell is None:
-            raise ValueError(f"{context}: all trade and liquidation fields are null")
-
-        cbuy = 0
-        csell = 0
-        vbuy = 0.0
-        vsell = 0.0
-
-    elif trade_null_count:
+) -> tuple[float | None, float | None]:
+    missing = sorted(_LIQ_CHECK_COLUMNS - set(columns))
+    if missing:
         raise ValueError(
-            f"{context}: trade count/volume fields must be either fully "
-            "present or fully null for a liquidation-only row"
+            f"{context}: fully null OHLC cannot be validated without columns {missing}"
         )
-
+    raw_trade = tuple(_row_value(row, columns, name) for name in ("cbuy", "csell", "vbuy", "vsell"))
+    trade_nulls = sum(value is None for value in raw_trade)
+    lbuy = nonnegative_float(_row_value(row, columns, "lbuy"), name=f"{context}.lbuy", allow_none=True)
+    lsell = nonnegative_float(_row_value(row, columns, "lsell"), name=f"{context}.lsell", allow_none=True)
+    if trade_nulls == 4:
+        if lbuy is None and lsell is None:
+            raise ValueError(f"{context}: all trade and liquidation fields are null")
+    elif trade_nulls:
+        raise ValueError(
+            f"{context}: trade fields must be fully present or fully null"
+        )
     else:
-        cbuy_value = nonnegative_count(
-            raw_cbuy,
-            name=f"{context}.cbuy",
+        cbuy = nonnegative_count(raw_trade[0], name=f"{context}.cbuy")
+        csell = nonnegative_count(raw_trade[1], name=f"{context}.csell")
+        vbuy = nonnegative_float(raw_trade[2], name=f"{context}.vbuy")
+        vsell = nonnegative_float(raw_trade[3], name=f"{context}.vsell")
+        if cbuy or csell or vbuy or vsell:
+            raise ValueError(
+                f"{context}: fully null OHLC has ordinary trade activity"
+            )
+    if not ((lbuy is not None and lbuy > 0.0) or (lsell is not None and lsell > 0.0)):
+        raise ValueError(
+            f"{context}: fully null OHLC requires positive liquidation activity"
         )
-        csell_value = nonnegative_count(
-            raw_csell,
-            name=f"{context}.csell",
-        )
-        vbuy_value = nonnegative_float(
-            raw_vbuy,
-            name=f"{context}.vbuy",
-        )
-        vsell_value = nonnegative_float(
-            raw_vsell,
-            name=f"{context}.vsell",
-        )
-
-        assert cbuy_value is not None
-        assert csell_value is not None
-        assert vbuy_value is not None
-        assert vsell_value is not None
-
-        cbuy = cbuy_value
-        csell = csell_value
-        vbuy = vbuy_value
-        vsell = vsell_value
-
-    lbuy = nonnegative_float(
-        raw_lbuy,
-        name=f"{context}.lbuy",
-        allow_none=True,
-    )
-    lsell = nonnegative_float(
-        raw_lsell,
-        name=f"{context}.lsell",
-        allow_none=True,
-    )
-
-    return cbuy, csell, vbuy, vsell, lbuy, lsell
+    return lbuy, lsell
 
 
 def parse_aggr_historical_payload(
@@ -372,80 +251,50 @@ def parse_aggr_historical_payload(
     policy: MarketPolicy,
     from_ms: int,
     to_ms: int,
-    timeframe_ms: int = SOURCE_INTERVAL_MS,
+    timeframe_ms: int,
 ) -> AggrHistoricalResponse:
-    """Parse one complete AGGR response into deterministic canonical points."""
-
-    interval = _strict_integer(
-        "timeframe_ms",
-        timeframe_ms,
-        positive=True,
-    )
-
-    if interval != SOURCE_INTERVAL_MS:
-        raise ValueError(
-            f"Collector version 1 requires timeframe_ms={SOURCE_INTERVAL_MS}"
-        )
-
-    start = _strict_ms_boundary(
-        "from_ms",
-        from_ms,
-        interval_ms=interval,
-    )
-    end = _strict_ms_boundary(
-        "to_ms",
-        to_ms,
-        interval_ms=interval,
-    )
-
+    """Parse one AGGR response into unique Binance OHLC bars only."""
+    interval = validate_interval_ms(timeframe_ms)
+    start = _strict_ms_boundary("from_ms", from_ms, interval_ms=interval)
+    end = _strict_ms_boundary("to_ms", to_ms, interval_ms=interval)
     if end <= start:
         raise ValueError("to_ms must be greater than from_ms")
-
     if not isinstance(payload, dict):
         raise ValueError("AGGR response must be one JSON object")
-
     if payload.get("format") != "point":
         raise ValueError(f"Unsupported AGGR response format: {payload.get('format')!r}")
 
     results = payload.get("results")
-
+    raw_columns = payload.get("columns")
     if not isinstance(results, list):
         raise ValueError("AGGR response results must be a list")
-
-    raw_columns = payload.get("columns")
-
     if not isinstance(raw_columns, dict):
         raise ValueError("AGGR response columns must be an object")
 
-    # aggr-server returns columns={} when a successful query contains no rows.
-    # That response still certifies the requested interval as successfully
-    # queried. A non-empty result always requires the complete column map.
     if not results:
         if raw_columns:
             _column_map(payload)
-
         return AggrHistoricalResponse(
-            points=(),
+            bars=(),
             exact_duplicates_dropped=0,
+            liquidation_only_rows_dropped=0,
             source_row_count=0,
             request_from_ms=start,
             request_to_ms=end,
+            timeframe_ms=interval,
         )
 
     columns = _column_map(payload)
-
-    selected = set(policy.selected_markets)
-    tier_by_market = policy.tier_by_market
-
-    unique: dict[tuple[int, str], CanonicalMarketPoint] = {}
+    expected_market = policy.price_market
+    unique_bars: dict[int, OhlcBar] = {}
+    unique_null_rows: dict[int, tuple[float | None, float | None]] = {}
     exact_duplicates = 0
+    liq_dropped = 0
 
     for row_number, raw_row in enumerate(results, start=1):
         if not isinstance(raw_row, list):
             raise ValueError(f"AGGR result row {row_number} must be a list")
-
         context = f"AGGR row {row_number}"
-
         timestamp = _timestamp_seconds(
             _row_value(raw_row, columns, "time"),
             row_number=row_number,
@@ -453,100 +302,115 @@ def parse_aggr_historical_payload(
             to_ms=end,
             interval_ms=interval,
         )
-
         market = str(_row_value(raw_row, columns, "market") or "").strip()
-
-        if not market:
-            raise ValueError(f"{context}: market must be non-empty")
-
-        if market not in selected:
+        if market != expected_market:
             raise ValueError(
-                f"{context}: API returned market {market!r} outside reviewed "
-                f"policy {policy.version!r}"
+                f"{context}: expected market {expected_market!r}, got {market!r}"
             )
 
-        o, h, l_, c = validate_nullable_ohlc(
-            open_=_row_value(raw_row, columns, "open"),
-            high=_row_value(raw_row, columns, "high"),
-            low=_row_value(raw_row, columns, "low"),
-            close=_row_value(raw_row, columns, "close"),
-            context=context,
+        raw_ohlc = tuple(
+            _row_value(raw_row, columns, name)
+            for name in ("open", "high", "low", "close")
         )
+        null_count = sum(value is None for value in raw_ohlc)
 
-        cbuy, csell, vbuy, vsell, lbuy, lsell = _flow_fields(
-            raw_row,
-            columns,
-            context=context,
-        )
-
-        if o is None:
-            ordinary_trade_activity = bool(
-                cbuy > 0 or csell > 0 or vbuy > 0.0 or vsell > 0.0
-            )
-            liquidation_activity = bool(
-                (lbuy is not None and lbuy > 0.0) or (lsell is not None and lsell > 0.0)
-            )
-
-            if ordinary_trade_activity:
+        if null_count == 4:
+            if timestamp in unique_bars:
                 raise ValueError(
-                    f"{context}: fully null OHLC is permitted only for a "
-                    "liquidation-only bucket with zero ordinary trade count/"
-                    "notional fields"
+                    f"Conflicting AGGR rows at timestamp {timestamp}: OHLC vs null"
                 )
-
-            if not liquidation_activity:
-                raise ValueError(
-                    f"{context}: fully null OHLC requires positive liquidation "
-                    "activity; an all-zero/null row is not a canonical market "
-                    "point"
-                )
-
-        point = CanonicalMarketPoint(
-            ts_utc_seconds=timestamp,
-            market=market,
-            open=o,
-            high=h,
-            low=l_,
-            close=c,
-            cbuy=cbuy,
-            csell=csell,
-            vbuy=vbuy,
-            vsell=vsell,
-            lbuy=lbuy,
-            lsell=lsell,
-            source_interval_ms=interval,
-            collector_schema_version=COLLECTOR_SCHEMA_VERSION,
-            market_policy_version=policy.version,
-            market_tier=tier_by_market[market],
-        )
-
-        existing = unique.get(point.key)
-
-        if existing is None:
-            unique[point.key] = point
+            liq_pair = _validate_liquidation_only_row(
+                raw_row, columns, context=context
+            )
+            previous_liq = unique_null_rows.get(timestamp)
+            if previous_liq is not None:
+                if previous_liq != liq_pair:
+                    raise ValueError(
+                        f"Conflicting liquidation-only rows at timestamp {timestamp}"
+                    )
+                exact_duplicates += 1
+                continue
+            unique_null_rows[timestamp] = liq_pair
+            liq_dropped += 1
             continue
 
-        if points_identical(existing, point):
+        if null_count:
+            raise ValueError(f"{context}: OHLC must be fully present or fully null")
+
+        if timestamp in unique_null_rows:
+            raise ValueError(
+                f"Conflicting AGGR rows at timestamp {timestamp}: null vs OHLC"
+            )
+
+        o, h, l_, c = validate_positive_ohlc(
+            open_=raw_ohlc[0],
+            high=raw_ohlc[1],
+            low=raw_ohlc[2],
+            close=raw_ohlc[3],
+            context=context,
+        )
+        bar = OhlcBar(ts_utc_seconds=timestamp, open=o, high=h, low=l_, close=c)
+        existing = unique_bars.get(timestamp)
+        if existing is not None:
+            if existing != bar:
+                raise ValueError(
+                    f"Conflicting AGGR rows share timestamp {timestamp}"
+                )
             exact_duplicates += 1
             continue
+        unique_bars[timestamp] = bar
 
-        raise ValueError(
-            "Conflicting AGGR rows share the same (time, market) key: " f"{point.key!r}"
-        )
-
-    points = tuple(unique[key] for key in sorted(unique))
-
+    bars = tuple(unique_bars[ts] for ts in sorted(unique_bars))
     return AggrHistoricalResponse(
-        points=points,
+        bars=bars,
         exact_duplicates_dropped=exact_duplicates,
+        liquidation_only_rows_dropped=liq_dropped,
         source_row_count=len(results),
         request_from_ms=start,
         request_to_ms=end,
+        timeframe_ms=interval,
     )
 
 
+class _RetryableAggrError(RuntimeError):
+    def __init__(self, message: str, *, retry_after_seconds: float = 0.0) -> None:
+        super().__init__(message)
+        self.retry_after_seconds = float(retry_after_seconds)
+
+
+@contextmanager
+def _open_aggr_response(client: httpx.Client, url: str) -> Iterator[httpx.Response]:
+    request = client.build_request("GET", url)
+    for redirects in range(_MAX_AGGR_REDIRECTS + 1):
+        response = client.send(request, stream=True, follow_redirects=False)
+        with closing(response):
+            next_request = response.next_request
+            if next_request is None:
+                yield response
+                return
+            if redirects == _MAX_AGGR_REDIRECTS:
+                raise RuntimeError("AGGR exceeded the HTTP redirect limit")
+        request = next_request
+
+
+def _read_aggr_body(response: httpx.Response, max_bytes: int) -> bytearray:
+    encoding = response.headers.get("Content-Encoding", "").strip().lower()
+    if encoding not in ("", "identity"):
+        raise ValueError(
+            "AGGR returned an unsupported content encoding; identity is required"
+        )
+    body = bytearray()
+    for chunk in response.iter_bytes():
+        if len(chunk) > max_bytes - len(body):
+            raise ValueError(
+                f"AGGR response exceeds {max_bytes:,} bytes; rejected without parsing"
+            )
+        body.extend(chunk)
+    return body
+
+
 class AggrHistoricalClient:
-    """Retrying synchronous client suitable for a GitHub Actions worker."""
+    """Retrying streaming client suitable for GitHub Actions collection."""
 
     def __init__(
         self,
@@ -554,19 +418,42 @@ class AggrHistoricalClient:
         timeout_seconds: float = 30.0,
         max_attempts: int = 4,
         initial_backoff_seconds: float = 1.0,
+        max_response_bytes: int = _DEFAULT_MAX_RESPONSE_BYTES,
         base_url: str = AGGR_HISTORICAL_BASE_URL,
     ) -> None:
-        if timeout_seconds <= 0:
-            raise ValueError("timeout_seconds must be > 0")
-        if max_attempts <= 0:
+        if timeout_seconds <= 0 or not math.isfinite(timeout_seconds):
+            raise ValueError("timeout_seconds must be finite and > 0")
+        if isinstance(max_attempts, bool) or max_attempts <= 0:
             raise ValueError("max_attempts must be > 0")
-        if initial_backoff_seconds <= 0:
-            raise ValueError("initial_backoff_seconds must be > 0")
+        if initial_backoff_seconds <= 0 or not math.isfinite(initial_backoff_seconds):
+            raise ValueError("initial_backoff_seconds must be finite and > 0")
+        if isinstance(max_response_bytes, bool) or max_response_bytes < 1_024:
+            raise ValueError("max_response_bytes must be >= 1024")
 
         self.timeout_seconds = float(timeout_seconds)
         self.max_attempts = int(max_attempts)
         self.initial_backoff_seconds = float(initial_backoff_seconds)
+        self.max_response_bytes = int(max_response_bytes)
         self.base_url = str(base_url).rstrip("/")
+        self._session_client: httpx.Client | None = None
+
+    def _new_client(self) -> httpx.Client:
+        return httpx.Client(
+            timeout=self.timeout_seconds,
+            follow_redirects=False,
+            headers=_AGGR_HEADERS,
+        )
+
+    @contextmanager
+    def poll_session(self) -> Iterator[None]:
+        if self._session_client is not None:
+            raise RuntimeError("An AGGR poll session is already active")
+        with self._new_client() as client:
+            self._session_client = client
+            try:
+                yield
+            finally:
+                self._session_client = None
 
     def fetch(
         self,
@@ -574,139 +461,80 @@ class AggrHistoricalClient:
         policy: MarketPolicy,
         from_ms: int,
         to_ms: int,
-        timeframe_ms: int = SOURCE_INTERVAL_MS,
+        timeframe_ms: int,
     ) -> AggrHistoricalResponse:
+        interval = validate_interval_ms(timeframe_ms)
         url = build_historical_url(
             from_ms=from_ms,
             to_ms=to_ms,
-            timeframe_ms=timeframe_ms,
-            markets=policy.selected_markets,
+            timeframe_ms=interval,
+            market=policy.price_market,
             base_url=self.base_url,
         )
 
-        headers = {
-            "Accept": "application/json, */*",
-            "Origin": "https://charts.aggr.trade",
-            "Referer": "https://charts.aggr.trade/",
-            "User-Agent": (
-                "Mozilla/5.0 (compatible; " "smp-aggr-subminute-collector/1.0)"
-            ),
-        }
-
         last_error: BaseException | None = None
+        active = self._session_client
+        scope = self._new_client() if active is None else nullcontext(active)
 
-        with httpx.Client(
-            timeout=self.timeout_seconds,
-            follow_redirects=True,
-            headers=headers,
-        ) as client:
+        with scope as client:
             for attempt in range(1, self.max_attempts + 1):
                 try:
-                    response = client.get(url)
+                    with _open_aggr_response(client, url) as response:
+                        status = response.status_code
+                        if status in _RETRYABLE_HTTP_STATUSES or 500 <= status <= 599:
+                            raise _RetryableAggrError(
+                                f"AGGR returned HTTP {status} for "
+                                f"{policy.base}/{interval}",
+                                retry_after_seconds=_retry_after_seconds(
+                                    response.headers.get("Retry-After")
+                                ),
+                            )
+                        response.raise_for_status()
+                        body = _read_aggr_body(response, self.max_response_bytes)
+                        try:
+                            payload = json.loads(
+                                body.decode("utf-8-sig"),
+                                parse_float=Decimal,
+                                parse_int=int,
+                                parse_constant=_reject_json_constant,
+                                object_pairs_hook=_unique_json_object,
+                            )
+                        except json.JSONDecodeError as exc:
+                            raise _RetryableAggrError(
+                                f"AGGR JSON decode failed for {policy.base}/{interval}: "
+                                f"{exc.msg} (line {exc.lineno}, col {exc.colno})"
+                            ) from None
+                        except UnicodeDecodeError as exc:
+                            raise _RetryableAggrError(
+                                f"AGGR UTF-8 decode failed for {policy.base}/{interval} "
+                                f"at byte {exc.start}: {exc.reason}"
+                            ) from None
+                        finally:
+                            del body
 
-                    if response.status_code == 429:
-                        retry_after = _retry_after_seconds(
-                            response.headers.get("Retry-After")
+                        return parse_aggr_historical_payload(
+                            payload,
+                            policy=policy,
+                            from_ms=from_ms,
+                            to_ms=to_ms,
+                            timeframe_ms=interval,
                         )
-
-                        raise _RetryableAggrError(
-                            f"AGGR returned HTTP 429 for {policy.base}",
-                            retry_after_seconds=retry_after,
-                        )
-
-                    if (
-                        response.status_code in _RETRYABLE_HTTP_STATUS_CODES
-                        or 500 <= response.status_code <= 599
-                    ):
-                        raise _RetryableAggrError(
-                            f"AGGR returned HTTP {response.status_code} "
-                            f"for {policy.base}",
-                            retry_after_seconds=_retry_after_seconds(
-                                response.headers.get("Retry-After")
-                            ),
-                        )
-
-                    response.raise_for_status()
-
-                    try:
-                        payload = json.loads(
-                            response.text,
-                            parse_float=Decimal,
-                            parse_int=int,
-                        )
-                    except json.JSONDecodeError as exc:
-                        raise _RetryableAggrError(
-                            f"AGGR returned invalid JSON for {policy.base}"
-                        ) from exc
-
-                    return parse_aggr_historical_payload(
-                        payload,
-                        policy=policy,
-                        from_ms=from_ms,
-                        to_ms=to_ms,
-                        timeframe_ms=timeframe_ms,
-                    )
-
                 except (
                     httpx.TimeoutException,
                     httpx.TransportError,
                     _RetryableAggrError,
                 ) as exc:
                     last_error = exc
-
                     if attempt >= self.max_attempts:
                         break
-
-                    delay = self.initial_backoff_seconds * (2 ** (attempt - 1))
-
+                    exponent = min(attempt - 1, 30)
+                    delay = self.initial_backoff_seconds * (2**exponent)
                     if isinstance(exc, _RetryableAggrError):
                         delay = max(delay, exc.retry_after_seconds)
-
                     time.sleep(delay)
 
         raise RuntimeError(
             f"AGGR historical GET failed after {self.max_attempts} attempt(s) "
-            f"for base={policy.base}, range=[{from_ms}, {to_ms})"
+            f"for base={policy.base}, interval_ms={interval}, "
+            f"range=[{from_ms}, {to_ms})"
         ) from last_error
-
-
-def _retry_after_seconds(value: Any) -> float:
-    text = str(value or "").strip()
-    if not text:
-        return 0.0
-
-    try:
-        numeric = float(text)
-    except ValueError:
-        numeric = None
-
-    if numeric is not None:
-        if not math.isfinite(numeric):
-            return 0.0
-        return max(0.0, numeric)
-
-    try:
-        retry_at = parsedate_to_datetime(text)
-    except TypeError, ValueError, OverflowError:
-        return 0.0
-
-    if retry_at.tzinfo is None or retry_at.utcoffset() is None:
-        retry_at = retry_at.replace(tzinfo=timezone.utc)
-    else:
-        retry_at = retry_at.astimezone(timezone.utc)
-
-    return max(
-        0.0,
-        (retry_at - datetime.now(tz=timezone.utc)).total_seconds(),
-    )
-
-
-class _RetryableAggrError(RuntimeError):
-    def __init__(
-        self,
-        message: str,
-        *,
-        retry_after_seconds: float = 0.0,
-    ) -> None:
-        super().__init__(message)
-        self.retry_after_seconds = float(retry_after_seconds)

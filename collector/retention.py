@@ -1,149 +1,112 @@
-# collector/retention.py
-"""Bounded retention planning for collector-owned archive objects."""
+"""Per-timeframe bounded UTC-day retention planning for collector-owned paths."""
 
 from __future__ import annotations
 
+from collections.abc import Iterable, Mapping
 from datetime import datetime, timezone
 import re
-from collections.abc import Iterable
 
-from collector.market_policy import SOURCE_INTERVAL_MS
 from collector.hf_store import normalize_repo_path
-
-_HOUR_MS = 3_600_000
+from collector.market_policy import DAY_MS, SUPPORTED_INTERVALS_MS
 
 _ARCHIVE_OBJECT_RE = re.compile(
-    r"^(?P<family>market_points|coverage)/"
+    r"^(?P<family>ohlc|coverage)/"
     r"(?P<base>BTC|ETH)/"
-    rf"{SOURCE_INTERVAL_MS}/"
+    r"(?P<interval_ms>5000|15000|60000)/"
     r"(?P<year>\d{4})/"
     r"(?P<month>\d{2})/"
-    r"(?P<day>\d{2})/"
-    r"(?P<hour>\d{2})"
+    r"(?P<day>\d{2})"
     r"(?P<suffix>\.parquet|\.json)$"
 )
 
 
-def archive_object_partition_start_ms(path_in_repo: str) -> int | None:
-    """Return an owned object's UTC-hour start, or None for unrelated paths."""
-
+def archive_object_identity(path_in_repo: str) -> tuple[int, str, int] | None:
+    """Return ``(day_start_ms, base, interval_ms)`` or None for unrelated paths."""
     path = normalize_repo_path(path_in_repo)
     match = _ARCHIVE_OBJECT_RE.fullmatch(path)
-
     if match is None:
         return None
-
     family = match.group("family")
     suffix = match.group("suffix")
-
-    if family == "market_points" and suffix != ".parquet":
+    if family == "ohlc" and suffix != ".parquet":
         return None
-
     if family == "coverage" and suffix != ".json":
         return None
-
     try:
         timestamp = datetime(
             int(match.group("year")),
             int(match.group("month")),
             int(match.group("day")),
-            int(match.group("hour")),
             tzinfo=timezone.utc,
         )
     except ValueError:
         return None
-
-    return int(timestamp.timestamp() * 1000)
+    return (
+        int(timestamp.timestamp()) * 1_000,
+        str(match.group("base")),
+        int(match.group("interval_ms")),
+    )
 
 
 def plan_retention_deletions(
     repository_files: Iterable[str],
     *,
-    cutoff_ms: int,
+    cutoff_ms_by_interval: Mapping[int, int],
+    eligible_lanes: Iterable[tuple[str, int]] | None = None,
     protected_paths: Iterable[str] = (),
     max_deletions: int = 500,
 ) -> tuple[str, ...]:
-    """Plan a bounded oldest-first collector retention deletion set.
-
-    ``max_deletions`` is the deletion share of the enclosing atomic commit
-    operation budget. Additions and replacements consume the same Hugging Face
-    commit-operation limit, so retention must not independently reserve all 500
-    operations.
-    """
-
-    if isinstance(cutoff_ms, bool) or not isinstance(cutoff_ms, int):
-        raise ValueError("cutoff_ms must be an integer")
-
-    if cutoff_ms <= 0:
-        raise ValueError("cutoff_ms must be positive")
-
-    if isinstance(max_deletions, bool) or not isinstance(max_deletions, int):
-        raise ValueError("max_deletions must be an integer")
-
-    if max_deletions < 0 or max_deletions > 500:
+    """Plan oldest-first atomic day-pair deletions within ``max_deletions``."""
+    for interval_ms in SUPPORTED_INTERVALS_MS:
+        if interval_ms in cutoff_ms_by_interval:
+            cutoff = cutoff_ms_by_interval[interval_ms]
+            if isinstance(cutoff, bool) or not isinstance(cutoff, int) or cutoff <= 0:
+                raise ValueError(
+                    f"cutoff_ms for {interval_ms} must be a positive integer"
+                )
+    if (
+        isinstance(max_deletions, bool)
+        or not isinstance(max_deletions, int)
+        or not 0 <= max_deletions <= 500
+    ):
         raise ValueError("max_deletions must be inside [0, 500]")
 
+    allowed_lanes = None if eligible_lanes is None else frozenset(eligible_lanes)
     protected = {
         normalize_repo_path(path) for path in protected_paths if str(path or "").strip()
     }
 
-    expired_by_partition: dict[
-        tuple[int, str],
-        list[str],
-    ] = {}
-
+    expired_by_partition: dict[tuple[int, str, int], list[str]] = {}
     for raw_path in repository_files:
         if not str(raw_path or "").strip():
             continue
-
         path = normalize_repo_path(raw_path)
-
         if path in protected:
             continue
-
-        match = _ARCHIVE_OBJECT_RE.fullmatch(path)
-        if match is None:
+        identity = archive_object_identity(path)
+        if identity is None:
             continue
-
-        partition_start_ms = archive_object_partition_start_ms(path)
-        if partition_start_ms is None:
+        day_start_ms, base, interval_ms = identity
+        if allowed_lanes is not None and (base, interval_ms) not in allowed_lanes:
             continue
-
-        # Retain any hour which still intersects the configured retention
-        # window. Delete only when the complete hour ended at/before cutoff.
-        if partition_start_ms + _HOUR_MS > cutoff_ms:
+        cutoff_ms = cutoff_ms_by_interval.get(interval_ms)
+        if cutoff_ms is None or day_start_ms + DAY_MS > cutoff_ms:
             continue
-
-        key = (
-            partition_start_ms,
-            str(match.group("base")),
-        )
-        expired_by_partition.setdefault(key, []).append(path)
+        expired_by_partition.setdefault(identity, []).append(path)
 
     planned: list[str] = []
-
     for key in sorted(expired_by_partition):
-        partition_paths = sorted(set(expired_by_partition[key]))
-
-        has_manifest = any(path.startswith("coverage/") for path in partition_paths)
-        has_parquet = any(path.startswith("market_points/") for path in partition_paths)
-
+        paths = sorted(set(expired_by_partition[key]))
+        has_manifest = any(path.startswith("coverage/") for path in paths)
+        has_parquet = any(path.startswith("ohlc/") for path in paths)
         if has_manifest and has_parquet:
-            # A complete partition is one ownership unit. If the remaining
-            # budget cannot hold both objects, stop before splitting the pair.
-            if len(planned) + len(partition_paths) > max_deletions:
+            if len(planned) + len(paths) > max_deletions:
                 break
-
-            planned.extend(partition_paths)
+            planned.extend(paths)
             continue
-
-        # Existing orphan objects may be removed singly. They are already an
-        # incomplete repository pair, so pairwise budgeting cannot restore
-        # atomicity for them.
         remaining = max_deletions - len(planned)
         if remaining <= 0:
             break
-
-        planned.extend(partition_paths[:remaining])
+        planned.extend(paths[:remaining])
 
     return tuple(planned)

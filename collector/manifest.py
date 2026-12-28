@@ -1,142 +1,216 @@
-# collector\manifest.py
-"""Deterministic sidecar manifests for hourly sub-minute partitions."""
+"""Deterministic UTC-day manifests with separate query and observed-slot evidence."""
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
+import re
 import tempfile
 from typing import Any
-from collections.abc import Iterable
 
 from collector.market_policy import (
-    COLLECTOR_SCHEMA_VERSION,
-    SOURCE_INTERVAL_MS,
+    DAY_MS,
+    MARKET_COMPLETENESS_UNPROVEN,
+    PARTITION_MANIFEST_SCHEMA,
     MarketPolicy,
+    interval_seconds,
+    max_rows_per_day,
+    normalize_base,
+    validate_interval_ms,
 )
-from collector.partition import (
-    HourlyPartition,
-    partition_data_path,
+from collector.models import OhlcBar
+from collector.partition import partition_data_path, require_day_start_ms
+
+_WHOLE_SECOND_ISO = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:Z|[+-]\d{2}:\d{2})")
+_EXPECTED_MANIFEST_KEYS = frozenset(
+    {
+        "schema",
+        "base",
+        "market",
+        "source_interval_ms",
+        "partition_start_utc",
+        "partition_end_utc",
+        "data_file",
+        "data_sha256",
+        "row_count",
+        "observed_slot_count",
+        "successful_query_ranges",
+        "observed_slot_ranges",
+        "market_completeness",
+    }
 )
 
-PARTITION_MANIFEST_SCHEMA_V1 = "smp_aggr_subminute_partition.v1"
-PARTITION_MANIFEST_SCHEMA_V2 = "smp_aggr_subminute_partition.v2"
 
-# Newly written manifests use v2. The reader continues accepting v1 so rolling
-# reconciliation can upgrade existing archive history without manual deletion.
-PARTITION_MANIFEST_SCHEMA = PARTITION_MANIFEST_SCHEMA_V2
+def _unique_json_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in out:
+            raise ValueError(f"Duplicate JSON key: {key!r}")
+        out[key] = value
+    return out
 
-MARKET_COMPLETENESS_UNPROVEN = "unproven"
+
+def _reject_json_constant(value: str) -> None:
+    raise ValueError(f"Non-finite JSON constant forbidden: {value}")
 
 
-class PartitionPolicyMismatchError(ValueError):
-    """The manifest is structurally readable but belongs to another policy."""
+def _iso_utc(timestamp_ms: int) -> str:
+    return datetime.fromtimestamp(timestamp_ms / 1_000, tz=timezone.utc).isoformat(
+        timespec="seconds"
+    )
+
+
+def _strict_sha256(name: str, value: Any) -> str:
+    if (
+        not isinstance(value, str)
+        or len(value) != 64
+        or any(ch not in "0123456789abcdef" for ch in value)
+    ):
+        raise ValueError(f"{name} must be a lowercase 64-char SHA-256 hex digest")
+    return value
+
+
+def _strict_int(name: str, value: Any, *, minimum: int = 0) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"{name} must be an integer, not bool")
+    if value < minimum:
+        raise ValueError(f"{name} must be >= {minimum}")
+    return value
+
+
+def _manifest_timestamp_ms(name: str, value: Any, *, interval_ms: int) -> int:
+    if not isinstance(value, str) or _WHOLE_SECOND_ISO.fullmatch(value) is None:
+        raise ValueError(f"{name} must be a whole-second timezone-aware ISO string")
+    parsed = datetime.fromisoformat(value.replace("Z", "+00:00")).astimezone(
+        timezone.utc
+    )
+    out = int(parsed.timestamp()) * 1_000
+    if out <= 0 or out % interval_ms != 0:
+        raise ValueError(f"{name} must align to a positive {interval_ms}ms boundary")
+    return out
 
 
 @dataclass(frozen=True, order=True, slots=True)
-class CoveredRange:
-    """One certified internal half-open millisecond range."""
+class TimeRange:
+    """Half-open millisecond interval ``[start_ms, end_ms)``."""
 
     start_ms: int
     end_ms: int
 
     def __post_init__(self) -> None:
         if isinstance(self.start_ms, bool) or not isinstance(self.start_ms, int):
-            raise ValueError("CoveredRange.start_ms must be an integer")
-
+            raise ValueError("TimeRange.start_ms must be an integer")
         if isinstance(self.end_ms, bool) or not isinstance(self.end_ms, int):
-            raise ValueError("CoveredRange.end_ms must be an integer")
-
+            raise ValueError("TimeRange.end_ms must be an integer")
         if self.start_ms <= 0 or self.end_ms <= self.start_ms:
-            raise ValueError("CoveredRange must be a non-empty positive range")
+            raise ValueError("TimeRange must be a positive non-empty [start, end)")
 
-        if (
-            self.start_ms % SOURCE_INTERVAL_MS != 0
-            or self.end_ms % SOURCE_INTERVAL_MS != 0
-        ):
-            raise ValueError("CoveredRange boundaries must align to five seconds")
+
+def normalize_time_ranges(
+    ranges: Iterable[TimeRange],
+    *,
+    interval_ms: int,
+    partition_start_ms: int,
+    partition_end_ms: int,
+) -> tuple[TimeRange, ...]:
+    """Clip, sort, and merge overlapping or adjacent ranges."""
+    interval = validate_interval_ms(interval_ms)
+    clipped: list[TimeRange] = []
+    for item in ranges:
+        if not isinstance(item, TimeRange):
+            raise TypeError("Expected TimeRange values")
+        if item.start_ms % interval != 0 or item.end_ms % interval != 0:
+            raise ValueError(f"TimeRange boundaries must align to {interval}ms")
+        start = max(item.start_ms, partition_start_ms)
+        end = min(item.end_ms, partition_end_ms)
+        if end > start:
+            clipped.append(TimeRange(start, end))
+    clipped.sort()
+    merged: list[TimeRange] = []
+    for item in clipped:
+        if not merged or item.start_ms > merged[-1].end_ms:
+            merged.append(item)
+        else:
+            prev = merged[-1]
+            merged[-1] = TimeRange(prev.start_ms, max(prev.end_ms, item.end_ms))
+    return tuple(merged)
+
+
+def observed_slot_ranges_from_bars(
+    bars: Iterable[OhlcBar],
+    *,
+    interval_ms: int,
+) -> tuple[TimeRange, ...]:
+    """Compress sorted unique valid OHLC bars into contiguous millisecond runs."""
+    interval = validate_interval_ms(interval_ms)
+    step_s = interval_seconds(interval)
+    runs: list[TimeRange] = []
+    cur_start_s: int | None = None
+    cur_end_s: int | None = None
+    for bar in bars:
+        ts = bar.ts_utc_seconds
+        if cur_start_s is None:
+            cur_start_s = ts
+            cur_end_s = ts + step_s
+        elif ts == cur_end_s:
+            cur_end_s = ts + step_s
+        else:
+            if ts < cur_end_s:
+                raise ValueError("Bars must be sorted and unique to build slot ranges")
+            runs.append(TimeRange(cur_start_s * 1_000, cur_end_s * 1_000))
+            cur_start_s = ts
+            cur_end_s = ts + step_s
+    if cur_start_s is not None and cur_end_s is not None:
+        runs.append(TimeRange(cur_start_s * 1_000, cur_end_s * 1_000))
+    return tuple(runs)
+
+
+def _count_slots(ranges: tuple[TimeRange, ...], interval_ms: int) -> int:
+    return sum((item.end_ms - item.start_ms) // interval_ms for item in ranges)
 
 
 @dataclass(frozen=True, slots=True)
 class PartitionManifest:
     schema: str
     base: str
+    market: str
     source_interval_ms: int
     partition_start_ms: int
     partition_end_ms: int
     data_file: str
     data_sha256: str
     row_count: int
-    collector_schema_version: str
-    market_policy_version: str
-    market_list_hash: str
-    selected_markets: tuple[str, ...]
-    price_market: str
-
-    # Successful AGGR storage-query provenance. This does not prove complete
-    # observation of every requested market.
-    successful_query_ranges: tuple[CoveredRange, ...]
-
-    # The reviewed AGGR endpoint supplies no market-level completeness proof.
-    market_completeness: str
-
-    @property
-    def covered_ranges(self) -> tuple[CoveredRange, ...]:
-        """Legacy compatibility alias for successful query ranges."""
-
-        return self.successful_query_ranges
-
-    @property
-    def partition_start_utc(self) -> datetime:
-        return datetime.fromtimestamp(
-            self.partition_start_ms / 1000,
-            tz=timezone.utc,
-        )
-
-    @property
-    def partition_end_utc(self) -> datetime:
-        return datetime.fromtimestamp(
-            self.partition_end_ms / 1000,
-            tz=timezone.utc,
-        )
+    observed_slot_count: int
+    successful_query_ranges: tuple[TimeRange, ...]
+    observed_slot_ranges: tuple[TimeRange, ...]
+    market_completeness: str = MARKET_COMPLETENESS_UNPROVEN
 
     def to_dict(self) -> dict[str, Any]:
-        payload: dict[str, Any] = {
+        return {
             "schema": self.schema,
             "base": self.base,
+            "market": self.market,
             "source_interval_ms": self.source_interval_ms,
             "partition_start_utc": _iso_utc(self.partition_start_ms),
             "partition_end_utc": _iso_utc(self.partition_end_ms),
             "data_file": self.data_file,
             "data_sha256": self.data_sha256,
             "row_count": self.row_count,
-            "collector_schema_version": self.collector_schema_version,
-            "market_policy_version": self.market_policy_version,
-            "market_list_hash": self.market_list_hash,
-            "selected_markets": list(self.selected_markets),
-            "price_market": self.price_market,
+            "observed_slot_count": self.observed_slot_count,
+            "successful_query_ranges": [
+                [_iso_utc(item.start_ms), _iso_utc(item.end_ms)]
+                for item in self.successful_query_ranges
+            ],
+            "observed_slot_ranges": [
+                [_iso_utc(item.start_ms), _iso_utc(item.end_ms)]
+                for item in self.observed_slot_ranges
+            ],
+            "market_completeness": self.market_completeness,
         }
-
-        serialized_ranges = [
-            [
-                _iso_utc(item.start_ms),
-                _iso_utc(item.end_ms),
-            ]
-            for item in self.successful_query_ranges
-        ]
-
-        if self.schema == PARTITION_MANIFEST_SCHEMA_V1:
-            payload["covered_ranges"] = serialized_ranges
-        elif self.schema == PARTITION_MANIFEST_SCHEMA_V2:
-            payload["successful_query_ranges"] = serialized_ranges
-            payload["market_completeness"] = self.market_completeness
-        else:
-            raise ValueError(f"Unsupported partition manifest schema {self.schema!r}")
-
-        return payload
 
     def to_bytes(self) -> bytes:
         return (
@@ -145,497 +219,232 @@ class PartitionManifest:
                 ensure_ascii=False,
                 sort_keys=True,
                 separators=(",", ":"),
+                allow_nan=False,
             )
             + "\n"
         ).encode("utf-8")
 
 
-def _iso_utc(timestamp_ms: int) -> str:
-    return datetime.fromtimestamp(
-        timestamp_ms / 1000,
-        tz=timezone.utc,
-    ).isoformat(timespec="seconds")
-
-
 def partition_manifest_path(
     base: str,
+    interval_ms: int,
     partition_start_ms: int,
 ) -> str:
-    base_u = str(base or "").strip().upper()
-    if base_u not in {"BTC", "ETH"}:
-        raise ValueError("Manifest base must be BTC or ETH")
-
-    if (
-        isinstance(partition_start_ms, bool)
-        or not isinstance(partition_start_ms, int)
-        or partition_start_ms <= 0
-        or partition_start_ms % 3_600_000 != 0
-    ):
-        raise ValueError("partition_start_ms must be a positive UTC-hour integer")
-
-    timestamp = datetime.fromtimestamp(
-        partition_start_ms / 1000,
-        tz=timezone.utc,
-    )
-
-    return f"coverage/{base_u}/{SOURCE_INTERVAL_MS}/" f"{timestamp:%Y/%m/%d/%H}.json"
-
-
-def normalize_covered_ranges(
-    ranges: Iterable[CoveredRange],
-    *,
-    partition_start_ms: int,
-    partition_end_ms: int,
-) -> tuple[CoveredRange, ...]:
-    """Clip, sort, and combine overlapping or adjacent coverage."""
-
-    clipped: list[CoveredRange] = []
-
-    for item in ranges:
-        if not isinstance(item, CoveredRange):
-            raise TypeError("covered ranges must contain CoveredRange values")
-
-        start = max(item.start_ms, partition_start_ms)
-        end = min(item.end_ms, partition_end_ms)
-
-        if end <= start:
-            continue
-
-        clipped.append(CoveredRange(start, end))
-
-    clipped.sort()
-
-    merged: list[CoveredRange] = []
-
-    for item in clipped:
-        if not merged:
-            merged.append(item)
-            continue
-
-        previous = merged[-1]
-
-        if item.start_ms <= previous.end_ms:
-            merged[-1] = CoveredRange(
-                previous.start_ms,
-                max(previous.end_ms, item.end_ms),
-            )
-        else:
-            merged.append(item)
-
-    return tuple(merged)
+    canonical = normalize_base(base)
+    interval = validate_interval_ms(interval_ms)
+    day_ms = require_day_start_ms(partition_start_ms)
+    timestamp = datetime.fromtimestamp(day_ms / 1_000, tz=timezone.utc)
+    return f"coverage/{canonical}/{interval}/{timestamp:%Y/%m/%d}.json"
 
 
 def build_partition_manifest(
-    partition: HourlyPartition,
     *,
     policy: MarketPolicy,
-    covered_ranges: Iterable[CoveredRange],
+    interval_ms: int,
+    partition_start_ms: int,
+    data_sha256: str,
+    bars: tuple[OhlcBar, ...],
+    successful_query_ranges: Iterable[TimeRange],
 ) -> PartitionManifest:
-    """Construct a manifest only after its Parquet file was written."""
-
-    if partition.base != policy.base:
-        raise ValueError("Partition and policy base do not match")
-
-    if partition.row_count != len(partition.points):
-        raise ValueError("Partition row_count does not match its points")
-
-    if len(partition.data_sha256) != 64 or any(
-        char not in "0123456789abcdef" for char in partition.data_sha256
-    ):
-        raise ValueError("Partition SHA-256 is invalid")
-
-    normalized_ranges = normalize_covered_ranges(
-        covered_ranges,
-        partition_start_ms=partition.partition_start_ms,
-        partition_end_ms=partition.partition_end_ms,
+    interval = validate_interval_ms(interval_ms)
+    day_ms = require_day_start_ms(partition_start_ms)
+    day_end_ms = day_ms + DAY_MS
+    digest = _strict_sha256("data_sha256", data_sha256)
+    data_file = partition_data_path(policy.base, interval, day_ms)
+    query_runs = normalize_time_ranges(
+        successful_query_ranges,
+        interval_ms=interval,
+        partition_start_ms=day_ms,
+        partition_end_ms=day_end_ms,
     )
-
+    observed_runs = observed_slot_ranges_from_bars(bars, interval_ms=interval)
+    observed_count = _count_slots(observed_runs, interval)
+    if observed_count != len(bars):
+        raise ValueError("observed_slot_count disagrees with bar count")
     return PartitionManifest(
         schema=PARTITION_MANIFEST_SCHEMA,
         base=policy.base,
-        source_interval_ms=SOURCE_INTERVAL_MS,
-        partition_start_ms=partition.partition_start_ms,
-        partition_end_ms=partition.partition_end_ms,
-        data_file=partition.data_file,
-        data_sha256=partition.data_sha256,
-        row_count=partition.row_count,
-        collector_schema_version=COLLECTOR_SCHEMA_VERSION,
-        market_policy_version=policy.version,
-        market_list_hash=policy.market_list_hash,
-        selected_markets=policy.selected_markets,
-        price_market=policy.price_market,
-        successful_query_ranges=normalized_ranges,
+        market=policy.price_market,
+        source_interval_ms=interval,
+        partition_start_ms=day_ms,
+        partition_end_ms=day_end_ms,
+        data_file=data_file,
+        data_sha256=digest,
+        row_count=len(bars),
+        observed_slot_count=observed_count,
+        successful_query_ranges=query_runs,
+        observed_slot_ranges=observed_runs,
         market_completeness=MARKET_COMPLETENESS_UNPROVEN,
     )
 
 
-def _strict_manifest_integer(
-    name: str,
-    value: Any,
+def _parse_canonical_range_list(
+    payload: dict[str, Any],
+    field_name: str,
     *,
-    nonnegative: bool = False,
-) -> int:
-    """Parse an exact manifest integer without truncating floats."""
-
-    if isinstance(value, bool):
-        raise ValueError(f"{name} must be an integer, not bool")
-
-    if isinstance(value, int):
-        output = value
-    elif isinstance(value, str):
-        text = value.strip()
-        if not text or not text.isdigit():
-            raise ValueError(f"{name} must be an integer; got {value!r}")
-        output = int(text)
-    else:
-        raise ValueError(f"{name} must be an integer; got {value!r}")
-
-    if nonnegative and output < 0:
-        raise ValueError(f"{name} must be non-negative; got {output}")
-
-    return output
-
-
-def _manifest_timestamp_ms(
-    name: str,
-    value: Any,
-) -> int:
-    """Parse one timezone-aware UTC manifest timestamp to milliseconds."""
-
-    try:
-        timestamp = datetime.fromisoformat(
-            str(value or "").strip().replace("Z", "+00:00")
+    interval_ms: int,
+    day_ms: int,
+    day_end_ms: int,
+) -> tuple[TimeRange, ...]:
+    raw_ranges = payload.get(field_name)
+    if not isinstance(raw_ranges, list):
+        raise ValueError(f"{field_name} must be a JSON list")
+    parsed: list[TimeRange] = []
+    for index, raw_item in enumerate(raw_ranges):
+        if not isinstance(raw_item, list) or len(raw_item) != 2:
+            raise ValueError(f"{field_name}[{index}] must be [start, end]")
+        start = _manifest_timestamp_ms(
+            f"{field_name}[{index}][0]", raw_item[0], interval_ms=interval_ms
         )
-    except (TypeError, ValueError) as exc:
-        raise ValueError(f"{name} must be a valid timezone-aware timestamp") from exc
-
-    if timestamp.tzinfo is None or timestamp.utcoffset() is None:
-        raise ValueError(f"{name} must be timezone-aware")
-
-    timestamp = timestamp.astimezone(timezone.utc)
-
-    if timestamp.microsecond != 0:
-        raise ValueError(f"{name} must be whole-second aligned")
-
-    output = int(timestamp.timestamp()) * 1000
-
-    if output <= 0 or output % SOURCE_INTERVAL_MS != 0:
-        raise ValueError(f"{name} must align to a positive five-second boundary")
-
-    return output
-
-
-def _strict_sha256(name: str, value: Any) -> str:
-    output = str(value or "").strip().lower()
-
-    if len(output) != 64 or any(
-        character not in "0123456789abcdef" for character in output
-    ):
-        raise ValueError(f"{name} must be a lowercase SHA-256 hexadecimal digest")
-
-    return output
+        end = _manifest_timestamp_ms(
+            f"{field_name}[{index}][1]", raw_item[1], interval_ms=interval_ms
+        )
+        if not (day_ms <= start < end <= day_end_ms):
+            raise ValueError(f"{field_name}[{index}] falls outside its UTC day")
+        parsed.append(TimeRange(start, end))
+    result = tuple(parsed)
+    canonical = normalize_time_ranges(
+        result,
+        interval_ms=interval_ms,
+        partition_start_ms=day_ms,
+        partition_end_ms=day_end_ms,
+    )
+    if result != canonical:
+        raise ValueError(
+            f"{field_name} must be sorted, non-overlapping, and non-adjacent"
+        )
+    return result
 
 
 def read_partition_manifest(
     path: Path,
     *,
     policy: MarketPolicy,
+    interval_ms: int,
     partition_start_ms: int,
 ) -> PartitionManifest:
-    """Read one collector-owned manifest and verify its complete identity."""
-
+    interval = validate_interval_ms(interval_ms)
+    day_ms = require_day_start_ms(partition_start_ms)
+    day_end_ms = day_ms + DAY_MS
     source = Path(path)
 
     try:
-        payload = json.loads(source.read_text(encoding="utf-8"))
+        raw_text = source.read_text(encoding="utf-8")
+        payload = json.loads(
+            raw_text,
+            object_pairs_hook=_unique_json_object,
+            parse_constant=_reject_json_constant,
+        )
     except OSError as exc:
-        raise ValueError(f"Could not read partition manifest {source}: {exc}") from exc
-    except json.JSONDecodeError as exc:
+        raise ValueError(f"Could not read manifest {source}: {exc}") from exc
+    except (UnicodeError, ValueError) as exc:
+        raise ValueError(f"Invalid manifest JSON {source}: {exc}") from exc
+
+    if not isinstance(payload, dict) or set(payload) != _EXPECTED_MANIFEST_KEYS:
         raise ValueError(
-            f"Partition manifest is invalid JSON: {source}: {exc}"
-        ) from exc
-
-    if not isinstance(payload, dict):
-        raise ValueError("Partition manifest must contain one JSON object")
-
-    schema = str(payload.get("schema") or "").strip()
-
-    if schema not in {
-        PARTITION_MANIFEST_SCHEMA_V1,
-        PARTITION_MANIFEST_SCHEMA_V2,
-    }:
-        raise ValueError(f"Unsupported partition manifest schema {schema!r}")
-
-    base = str(payload.get("base") or "").strip().upper()
-    if base != policy.base:
-        raise ValueError(
-            f"Partition manifest base mismatch: expected {policy.base!r}, "
-            f"got {base!r}"
+            f"Manifest keys must equal {sorted(_EXPECTED_MANIFEST_KEYS)}"
         )
+    if payload["schema"] != PARTITION_MANIFEST_SCHEMA:
+        raise ValueError(f"Unsupported manifest schema: {payload['schema']!r}")
+    if payload["base"] != policy.base:
+        raise ValueError("Manifest base mismatch")
+    if payload["market"] != policy.price_market:
+        raise ValueError("Manifest market mismatch")
+    if _strict_int("source_interval_ms", payload["source_interval_ms"], minimum=1) != interval:
+        raise ValueError("Manifest source_interval_ms mismatch")
 
-    start_ms = _strict_manifest_integer(
-        "partition_start_ms",
-        partition_start_ms,
+    obs_start = _manifest_timestamp_ms(
+        "partition_start_utc", payload["partition_start_utc"], interval_ms=interval
     )
-    if start_ms <= 0 or start_ms % 3_600_000 != 0:
-        raise ValueError("partition_start_ms must be a positive UTC-hour boundary")
-
-    end_ms = start_ms + 3_600_000
-
-    observed_start = _manifest_timestamp_ms(
-        "partition_start_utc",
-        payload.get("partition_start_utc"),
+    obs_end = _manifest_timestamp_ms(
+        "partition_end_utc", payload["partition_end_utc"], interval_ms=interval
     )
-    observed_end = _manifest_timestamp_ms(
-        "partition_end_utc",
-        payload.get("partition_end_utc"),
+    if obs_start != day_ms or obs_end != day_end_ms:
+        raise ValueError("Manifest UTC-day identity mismatch")
+
+    expected_data_file = partition_data_path(policy.base, interval, day_ms)
+    if payload["data_file"] != expected_data_file:
+        raise ValueError("Manifest data_file mismatch")
+
+    data_sha256 = _strict_sha256("data_sha256", payload["data_sha256"])
+    row_count = _strict_int("row_count", payload["row_count"], minimum=0)
+    obs_count = _strict_int(
+        "observed_slot_count", payload["observed_slot_count"], minimum=0
     )
+    cap = max_rows_per_day(interval)
+    if row_count > cap or obs_count != row_count:
+        raise ValueError("Manifest row_count/observed_slot_count mismatch or overflow")
 
-    if observed_start != start_ms or observed_end != end_ms:
-        raise ValueError("Partition manifest hourly identity does not match its path")
+    if payload["market_completeness"] != MARKET_COMPLETENESS_UNPROVEN:
+        raise ValueError("Unsupported market_completeness value")
 
-    interval = _strict_manifest_integer(
-        "source_interval_ms",
-        payload.get("source_interval_ms"),
+    query_ranges = _parse_canonical_range_list(
+        payload,
+        "successful_query_ranges",
+        interval_ms=interval,
+        day_ms=day_ms,
+        day_end_ms=day_end_ms,
     )
-    if interval != SOURCE_INTERVAL_MS:
-        raise ValueError("Partition manifest source_interval_ms is inconsistent")
-
-    expected_data_file = partition_data_path(
-        policy.base,
-        start_ms,
+    observed_ranges = _parse_canonical_range_list(
+        payload,
+        "observed_slot_ranges",
+        interval_ms=interval,
+        day_ms=day_ms,
+        day_end_ms=day_end_ms,
     )
-    data_file = (
-        str(payload.get("data_file") or "")
-        .strip()
-        .replace(
-            "\\",
-            "/",
-        )
-    )
-    if data_file != expected_data_file:
-        raise ValueError(
-            f"Partition manifest data_file mismatch: "
-            f"expected {expected_data_file!r}, got {data_file!r}"
-        )
-
-    data_sha256 = _strict_sha256(
-        "data_sha256",
-        payload.get("data_sha256"),
-    )
-    row_count = _strict_manifest_integer(
-        "row_count",
-        payload.get("row_count"),
-        nonnegative=True,
-    )
-
-    collector_version = str(payload.get("collector_schema_version") or "").strip()
-    if collector_version != COLLECTOR_SCHEMA_VERSION:
-        raise ValueError("Partition manifest collector_schema_version is inconsistent")
-
-    policy_version = str(payload.get("market_policy_version") or "").strip()
-
-    if not policy_version:
-        raise ValueError("Partition manifest market_policy_version must be non-empty")
-
-    market_list_hash = _strict_sha256(
-        "market_list_hash",
-        payload.get("market_list_hash"),
-    )
-
-    raw_markets = payload.get("selected_markets")
-    if not isinstance(raw_markets, list):
-        raise ValueError("selected_markets must be a JSON list")
-
-    selected_markets = tuple(str(value or "").strip() for value in raw_markets)
-
-    if (
-        not selected_markets
-        or any(not market for market in selected_markets)
-        or len(selected_markets) != len(set(selected_markets))
-        or selected_markets != tuple(sorted(selected_markets))
-    ):
-        raise ValueError(
-            "Partition manifest selected_markets must be non-empty, "
-            "unique, and sorted"
-        )
-
-    price_market = str(payload.get("price_market") or "").strip()
-
-    if not price_market or price_market not in selected_markets:
-        raise ValueError(
-            "Partition manifest price_market must be non-empty and included "
-            "in selected_markets"
-        )
-
-    observed_policy_identity = (
-        policy_version,
-        market_list_hash,
-        selected_markets,
-        price_market,
-    )
-    expected_policy_identity = (
-        policy.version,
-        policy.market_list_hash,
-        policy.selected_markets,
-        policy.price_market,
-    )
-
-    if observed_policy_identity != expected_policy_identity:
-        raise PartitionPolicyMismatchError(
-            "Partition manifest belongs to a different market-policy era: "
-            f"expected version={policy.version!r}, "
-            f"hash={policy.market_list_hash!r}; "
-            f"observed version={policy_version!r}, "
-            f"hash={market_list_hash!r}."
-        )
-
-    if schema == PARTITION_MANIFEST_SCHEMA_V1:
-        range_field = "covered_ranges"
-        market_completeness = MARKET_COMPLETENESS_UNPROVEN
-
-        # A v1 field named covered_ranges never carried source evidence capable
-        # of proving market completeness. It is interpreted conservatively as
-        # successful storage-query provenance.
-        if "successful_query_ranges" in payload:
-            raise ValueError(
-                "Version-1 manifest must not contain " "successful_query_ranges"
-            )
-        if "market_completeness" in payload:
-            raise ValueError("Version-1 manifest must not contain market_completeness")
-    else:
-        range_field = "successful_query_ranges"
-        market_completeness = (
-            str(payload.get("market_completeness") or "").strip().lower()
-        )
-
-        if "covered_ranges" in payload:
-            raise ValueError(
-                "Version-2 manifest must not contain legacy covered_ranges"
-            )
-
-        if market_completeness != MARKET_COMPLETENESS_UNPROVEN:
-            raise ValueError(
-                "Version-2 manifest market_completeness must currently be "
-                f"{MARKET_COMPLETENESS_UNPROVEN!r}; got "
-                f"{market_completeness!r}"
-            )
-
-    raw_ranges = payload.get(range_field)
-    if not isinstance(raw_ranges, list):
-        raise ValueError(f"{range_field} must be a JSON list")
-
-    parsed_ranges: list[CoveredRange] = []
-
-    for index, raw_range in enumerate(raw_ranges):
-        if not isinstance(raw_range, list) or len(raw_range) != 2:
-            raise ValueError(f"{range_field}[{index}] must be [start, end]")
-
-        range_start = _manifest_timestamp_ms(
-            f"{range_field}[{index}][0]",
-            raw_range[0],
-        )
-        range_end = _manifest_timestamp_ms(
-            f"{range_field}[{index}][1]",
-            raw_range[1],
-        )
-
-        if range_start < start_ms or range_end > end_ms or range_end <= range_start:
-            raise ValueError(f"{range_field}[{index}] is outside its partition")
-
-        parsed_ranges.append(
-            CoveredRange(
-                range_start,
-                range_end,
-            )
-        )
-
-    successful_query_ranges = tuple(parsed_ranges)
-
-    canonical_ranges = normalize_covered_ranges(
-        successful_query_ranges,
-        partition_start_ms=start_ms,
-        partition_end_ms=end_ms,
-    )
-
-    # Collector-produced manifests always contain already-sorted, merged,
-    # non-overlapping, non-adjacent ranges.
-    if successful_query_ranges != canonical_ranges:
-        raise ValueError(f"Partition manifest {range_field} is not canonical")
+    if _count_slots(observed_ranges, interval) != obs_count:
+        raise ValueError("Manifest observed_slot_ranges disagrees with count")
 
     return PartitionManifest(
-        schema=schema,
-        base=base,
+        schema=PARTITION_MANIFEST_SCHEMA,
+        base=policy.base,
+        market=policy.price_market,
         source_interval_ms=interval,
-        partition_start_ms=start_ms,
-        partition_end_ms=end_ms,
-        data_file=data_file,
+        partition_start_ms=day_ms,
+        partition_end_ms=day_end_ms,
+        data_file=expected_data_file,
         data_sha256=data_sha256,
         row_count=row_count,
-        collector_schema_version=collector_version,
-        market_policy_version=policy_version,
-        market_list_hash=market_list_hash,
-        selected_markets=selected_markets,
-        price_market=price_market,
-        successful_query_ranges=successful_query_ranges,
-        market_completeness=market_completeness,
+        observed_slot_count=obs_count,
+        successful_query_ranges=query_ranges,
+        observed_slot_ranges=observed_ranges,
+        market_completeness=MARKET_COMPLETENESS_UNPROVEN,
     )
 
 
-def write_partition_manifest(
-    root: Path,
-    manifest: PartitionManifest,
-) -> Path:
-    """Atomically write deterministic JSON after Parquet persistence."""
-
-    relative_path = partition_manifest_path(
-        manifest.base,
-        manifest.partition_start_ms,
+def write_partition_manifest(root: Path, manifest: PartitionManifest) -> Path:
+    relative = partition_manifest_path(
+        manifest.base, manifest.source_interval_ms, manifest.partition_start_ms
     )
-    target = Path(root) / relative_path
+    target = Path(root) / relative
     target.parent.mkdir(parents=True, exist_ok=True)
-
     descriptor, temp_name = tempfile.mkstemp(
         prefix=f".{target.name}.",
         suffix=".tmp",
         dir=target.parent,
     )
     descriptor_owned = True
-
     try:
         handle = os.fdopen(descriptor, "wb")
-
-        # From here the file object owns the descriptor and closes it, also
-        # when write/fsync fails inside the with-block. Never os.close() a
-        # descriptor number after ownership transfer: it may already belong
-        # to an unrelated file.
         descriptor_owned = False
-
         with handle:
             handle.write(manifest.to_bytes())
             handle.flush()
             os.fsync(handle.fileno())
-
         os.replace(temp_name, target)
-
     except BaseException as exc:
         if descriptor_owned:
             try:
                 os.close(descriptor)
             except OSError as cleanup_error:
                 exc.add_note(
-                    "Could not close the unpublished manifest temporary "
-                    f"file descriptor: {cleanup_error}"
+                    f"Could not close manifest temporary fd: {cleanup_error}"
                 )
-
         try:
             Path(temp_name).unlink(missing_ok=True)
         except OSError as cleanup_error:
             exc.add_note(
-                "Could not remove unpublished manifest temporary "
-                f"file {temp_name}: {cleanup_error}"
+                f"Could not remove manifest temporary file {temp_name}: {cleanup_error}"
             )
-
         raise
-
     return target

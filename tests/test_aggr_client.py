@@ -1,21 +1,26 @@
-# tests\test_aggr_client.py
 from __future__ import annotations
 
 from urllib.parse import unquote
 
+import httpx
 import pytest
 
-from collector.aggr_client import (
-    build_historical_url,
-    parse_aggr_historical_payload,
-)
-from collector.market_policy import BTC_POLICY
+import collector.aggr_client as aggr_client
+from collector.aggr_client import build_historical_url, parse_aggr_historical_payload
+from collector.market_policy import BTC_POLICY, ETH_POLICY, get_market_policy
 
-FROM_MS = 1_786_560_615_000
-TO_MS = 1_786_560_645_000
+FROM_MS = 1_786_560_600_000
+TO_MS = 1_786_560_720_000
 
 
-def _payload(rows: list[list]) -> dict:
+def _ohlc_only_payload(rows: list[list], *, extra_cols: dict[str, int] | None = None) -> dict:
+    cols = {"time": 0, "market": 1, "open": 2, "high": 3, "low": 4, "close": 5}
+    if extra_cols:
+        cols.update(extra_cols)
+    return {"format": "point", "columns": cols, "results": rows}
+
+
+def _full_payload(rows: list[list]) -> dict:
     return {
         "format": "point",
         "columns": {
@@ -36,195 +41,64 @@ def _payload(rows: list[list]) -> dict:
     }
 
 
-def _btc_row(
-    *,
-    timestamp: int = 1_786_560_615,
-    market: str = "BINANCE_FUTURES:btcusdt",
-    vbuy: float = 13_186.0144,
-    vsell: float = 29_922.0624,
-) -> list:
-    return [
-        timestamp,
-        11,
-        63_394.3,
-        7,
-        63_394.3,
-        None,
-        63_394.2,
-        None,
-        market,
-        63_394.2,
-        vbuy,
-        vsell,
-    ]
-
-
-def test_builds_encoded_get_url_with_half_open_boundaries() -> None:
-    markets = (
-        "BINANCE_FUTURES:btcusdt",
-        "DERIBIT:BTC_USDC-PERPETUAL",
-    )
-
+@pytest.mark.parametrize("interval_ms", [5_000, 15_000, 60_000])
+def test_builds_single_market_url_for_all_grids(interval_ms: int) -> None:
     url = build_historical_url(
         from_ms=FROM_MS,
         to_ms=TO_MS,
-        timeframe_ms=5000,
-        markets=markets,
+        timeframe_ms=interval_ms,
+        market=BTC_POLICY.price_market,
     )
-
     assert url.startswith(
-        "https://api.aggr.trade/historical/" f"{FROM_MS}/{TO_MS}/5000/"
+        f"https://api.aggr.trade/historical/{FROM_MS}/{TO_MS}/{interval_ms}/"
     )
-
-    decoded = unquote(url.rsplit("/", 1)[-1])
-    assert decoded == "+".join(markets)
-    assert "%3A" in url
-    assert "%2B" in url
+    assert unquote(url.rsplit("/", 1)[-1]) == "BINANCE_FUTURES:btcusdt"
 
 
-def test_rejects_unaligned_url_boundaries() -> None:
+def test_rejects_unaligned_and_unsupported_timeframes() -> None:
     with pytest.raises(ValueError, match="align"):
         build_historical_url(
-            from_ms=FROM_MS + 1,
+            from_ms=FROM_MS + 5_000,
             to_ms=TO_MS,
-            timeframe_ms=5000,
-            markets=BTC_POLICY.selected_markets,
+            timeframe_ms=15_000,
+            market=BTC_POLICY.price_market,
+        )
+    with pytest.raises(ValueError, match="Unsupported interval_ms"):
+        build_historical_url(
+            from_ms=FROM_MS,
+            to_ms=TO_MS,
+            timeframe_ms=10_000,
+            market=BTC_POLICY.price_market,
         )
 
 
-def test_parser_uses_dynamic_column_indexes() -> None:
-    payload = {
-        "format": "point",
-        "columns": {
-            "market": 0,
-            "time": 1,
-            "open": 2,
-            "high": 3,
-            "low": 4,
-            "close": 5,
-            "cbuy": 6,
-            "csell": 7,
-            "vbuy": 8,
-            "vsell": 9,
-            "lbuy": 10,
-            "lsell": 11,
-        },
-        "results": [
+def test_parses_ohlc_only_projection_without_volume_columns() -> None:
+    parsed = parse_aggr_historical_payload(
+        _ohlc_only_payload(
             [
-                "BINANCE_FUTURES:btcusdt",
-                1_786_560_615,
-                63_394.2,
-                63_394.3,
-                63_394.2,
-                63_394.3,
-                11,
-                7,
-                13_186.0144,
-                29_922.0624,
-                None,
-                None,
+                [1_786_560_600, "BINANCE_FUTURES:btcusdt", 100.0, 102.0, 99.0, 101.0],
+                [1_786_560_660, "BINANCE_FUTURES:btcusdt", 101.0, 103.0, 100.0, 102.0],
             ]
-        ],
-    }
-
-    parsed = parse_aggr_historical_payload(
-        payload,
+        ),
         policy=BTC_POLICY,
         from_ms=FROM_MS,
         to_ms=TO_MS,
+        timeframe_ms=60_000,
     )
-
-    assert len(parsed.points) == 1
-    point = parsed.points[0]
-
-    assert point.market == "BINANCE_FUTURES:btcusdt"
-    assert point.ts_utc_seconds == 1_786_560_615
-    assert point.vbuy == pytest.approx(13_186.0144)
-    assert point.vsell == pytest.approx(29_922.0624)
-    assert point.market_tier == "USDT"
+    assert len(parsed.bars) == 2
+    assert parsed.bars[0].ts_utc_seconds == 1_786_560_600
+    assert parsed.bars[1].ts_utc_seconds == 1_786_560_660
+    assert parsed.liquidation_only_rows_dropped == 0
 
 
-def test_exact_duplicates_are_collapsed() -> None:
-    row = _btc_row()
-
-    parsed = parse_aggr_historical_payload(
-        _payload([row, list(row)]),
-        policy=BTC_POLICY,
-        from_ms=FROM_MS,
-        to_ms=TO_MS,
-    )
-
-    assert len(parsed.points) == 1
-    assert parsed.source_row_count == 2
-    assert parsed.exact_duplicates_dropped == 1
-
-
-def test_conflicting_duplicates_fail_closed() -> None:
-    first = _btc_row(vbuy=100.0)
-    second = _btc_row(vbuy=101.0)
-
-    with pytest.raises(ValueError, match="Conflicting AGGR rows"):
-        parse_aggr_historical_payload(
-            _payload([first, second]),
-            policy=BTC_POLICY,
-            from_ms=FROM_MS,
-            to_ms=TO_MS,
-        )
-
-
-def test_sub_nanoscopic_duplicate_difference_is_still_a_conflict() -> None:
-    first = _btc_row(vbuy=100.0)
-    second = _btc_row(vbuy=100.0 + 5e-10)
-
-    with pytest.raises(ValueError, match="Conflicting AGGR rows"):
-        parse_aggr_historical_payload(
-            _payload([first, second]),
-            policy=BTC_POLICY,
-            from_ms=FROM_MS,
-            to_ms=TO_MS,
-        )
-
-
-def test_market_outside_reviewed_policy_fails_closed() -> None:
-    with pytest.raises(ValueError, match="outside reviewed policy"):
-        parse_aggr_historical_payload(
-            _payload(
-                [
-                    _btc_row(
-                        market="BINANCE:btcusdt",
-                    )
-                ]
-            ),
-            policy=BTC_POLICY,
-            from_ms=FROM_MS,
-            to_ms=TO_MS,
-        )
-
-
-def test_result_end_boundary_is_exclusive() -> None:
-    with pytest.raises(ValueError, match="outside requested"):
-        parse_aggr_historical_payload(
-            _payload(
-                [
-                    _btc_row(
-                        timestamp=TO_MS // 1000,
-                    )
-                ]
-            ),
-            policy=BTC_POLICY,
-            from_ms=FROM_MS,
-            to_ms=TO_MS,
-        )
-
-
-def test_liquidation_only_row_has_zero_trade_flow() -> None:
-    row = [
-        1_786_560_615,
+def test_liquidation_only_rows_dropped_and_conflicts_rejected() -> None:
+    liq = [
+        1_786_560_600,
         None,
         None,
         None,
         None,
-        2500.0,
+        250.0,
         None,
         0.0,
         "BINANCE_FUTURES:btcusdt",
@@ -232,204 +106,97 @@ def test_liquidation_only_row_has_zero_trade_flow() -> None:
         None,
         None,
     ]
-
+    ohlc = [
+        1_786_560_615,
+        2,
+        101.0,
+        1,
+        102.0,
+        None,
+        99.0,
+        None,
+        "BINANCE_FUTURES:btcusdt",
+        100.0,
+        500.0,
+        200.0,
+    ]
     parsed = parse_aggr_historical_payload(
-        _payload([row]),
+        _full_payload([liq, list(liq), ohlc, list(ohlc)]),
         policy=BTC_POLICY,
         from_ms=FROM_MS,
         to_ms=TO_MS,
+        timeframe_ms=15_000,
     )
+    assert len(parsed.bars) == 1
+    assert parsed.liquidation_only_rows_dropped == 1
+    assert parsed.exact_duplicates_dropped == 2
 
-    point = parsed.points[0]
-
-    assert point.open is None
-    assert point.cbuy == 0
-    assert point.csell == 0
-    assert point.vbuy == 0.0
-    assert point.vsell == 0.0
-    assert point.lbuy == pytest.approx(2500.0)
-
-
-def test_parser_rejects_null_ohlc_with_positive_trade_flow() -> None:
-    row = _btc_row()
-
-    # OHLC field indexes in _payload():
-    # close=2, high=4, low=6, open=9.
-    for index in (2, 4, 6, 9):
-        row[index] = None
-
-    with pytest.raises(
-        ValueError,
-        match="fully null OHLC.*zero ordinary trade",
-    ):
+    # Mixing null-OHLC and non-null OHLC at the same key must fail closed.
+    bad = list(ohlc)
+    bad[0] = 1_786_560_600
+    with pytest.raises(ValueError, match="OHLC vs null|null vs OHLC"):
         parse_aggr_historical_payload(
-            _payload([row]),
+            _full_payload([liq, bad]),
             policy=BTC_POLICY,
             from_ms=FROM_MS,
             to_ms=TO_MS,
+            timeframe_ms=15_000,
         )
 
 
-def test_partial_null_trade_fields_are_rejected() -> None:
-    row = _btc_row()
-    row[1] = None
-
-    with pytest.raises(ValueError, match="fully present or fully null"):
+def test_eth_policy_and_foreign_market_rejected() -> None:
+    assert get_market_policy("eth") is ETH_POLICY
+    with pytest.raises(ValueError, match="expected market"):
         parse_aggr_historical_payload(
-            _payload([row]),
-            policy=BTC_POLICY,
+            _ohlc_only_payload(
+                [[1_786_560_600, "BINANCE_FUTURES:btcusdt", 100.0, 102.0, 99.0, 101.0]]
+            ),
+            policy=ETH_POLICY,
             from_ms=FROM_MS,
             to_ms=TO_MS,
+            timeframe_ms=60_000,
         )
 
 
-def test_malformed_ohlc_is_rejected() -> None:
-    row = _btc_row()
-    row[4] = 63_000.0  # high below open/close
-
-    with pytest.raises(ValueError, match="high is below"):
-        parse_aggr_historical_payload(
-            _payload([row]),
-            policy=BTC_POLICY,
-            from_ms=FROM_MS,
-            to_ms=TO_MS,
-        )
-
-
-def test_rejects_fractional_millisecond_boundary_instead_of_truncating() -> None:
-    with pytest.raises(ValueError, match="millisecond integer"):
-        build_historical_url(
-            from_ms=float(FROM_MS) + 0.5,
-            to_ms=TO_MS,
-            timeframe_ms=5000,
-            markets=BTC_POLICY.selected_markets,
-        )
-
-
-def test_parser_rejects_non_five_second_timeframe() -> None:
-    with pytest.raises(
-        ValueError,
-        match="requires timeframe_ms=5000",
-    ):
-        parse_aggr_historical_payload(
-            _payload([_btc_row()]),
-            policy=BTC_POLICY,
-            from_ms=FROM_MS,
-            to_ms=TO_MS,
-            timeframe_ms=10_000,
-        )
-
-
-def test_rejects_fractional_timeframe_instead_of_truncating() -> None:
-    with pytest.raises(ValueError, match="timeframe_ms must be an integer"):
-        build_historical_url(
-            from_ms=FROM_MS,
-            to_ms=TO_MS,
-            timeframe_ms=5000.9,
-            markets=BTC_POLICY.selected_markets,
-        )
-
-
-def test_rejects_fractional_response_column_index() -> None:
-    payload = _payload([_btc_row()])
-    payload["columns"]["vbuy"] = 10.9
-
-    with pytest.raises(ValueError, match="column index.*vbuy.*invalid"):
-        parse_aggr_historical_payload(
-            payload,
-            policy=BTC_POLICY,
-            from_ms=FROM_MS,
-            to_ms=TO_MS,
-        )
-
-
-def test_successful_empty_response_accepts_empty_column_map() -> None:
-    parsed = parse_aggr_historical_payload(
-        {
-            "format": "point",
-            "columns": {},
-            "results": [],
-        },
-        policy=BTC_POLICY,
-        from_ms=FROM_MS,
-        to_ms=TO_MS,
-    )
-
-    assert parsed.points == ()
-    assert parsed.source_row_count == 0
-    assert parsed.exact_duplicates_dropped == 0
-    assert parsed.request_from_ms == FROM_MS
-    assert parsed.request_to_ms == TO_MS
-
-
-@pytest.mark.parametrize("status_code", [408, 425, 429, 500, 503])
-def test_retryable_http_status_honors_retry_after(
-    monkeypatch,
-    status_code: int,
-) -> None:
-    import httpx
-
-    import collector.aggr_client as aggr_client
-
-    sleeps: list[float] = []
-
-    class FakeClient:
-        def __init__(self) -> None:
-            self.calls = 0
+def test_rejects_oversized_and_compressed_responses(monkeypatch) -> None:
+    class _Client:
+        def __init__(self, response: httpx.Response) -> None:
+            self._response = response
 
         def __enter__(self):
             return self
 
-        def __exit__(self, exc_type, exc_value, traceback):
+        def __exit__(self, *_a):
             return False
 
-        def get(self, url: str) -> httpx.Response:
-            self.calls += 1
-            request = httpx.Request("GET", url)
+        def build_request(self, method: str, url: str) -> httpx.Request:
+            return httpx.Request(method, url)
 
-            if self.calls == 1:
-                return httpx.Response(
-                    status_code,
-                    headers={"Retry-After": "7"},
-                    request=request,
-                )
+        def send(self, _req, *, stream: bool, follow_redirects: bool):
+            assert stream is True and follow_redirects is False
+            return self._response
 
-            return httpx.Response(
-                200,
-                json={
-                    "format": "point",
-                    "columns": {},
-                    "results": [],
-                },
-                request=request,
-            )
+    req = httpx.Request("GET", "https://api.aggr.trade/historical")
+    oversized = httpx.Response(200, content=b"x" * 2_048, request=req)
+    monkeypatch.setattr(aggr_client.httpx, "Client", lambda **_k: _Client(oversized))
+    client = aggr_client.AggrHistoricalClient(max_attempts=1, max_response_bytes=1_024)
+    with pytest.raises(ValueError, match="exceeds 1,024 bytes"):
+        client.fetch(
+            policy=BTC_POLICY, from_ms=FROM_MS, to_ms=TO_MS, timeframe_ms=60_000
+        )
 
-    fake = FakeClient()
-
-    monkeypatch.setattr(
-        aggr_client.httpx,
-        "Client",
-        lambda **kwargs: fake,
+    gzipped = httpx.Response(
+        200,
+        headers={"Content-Encoding": "gzip"},
+        stream=httpx.ByteStream(b"{}"),
+        request=req,
     )
-    monkeypatch.setattr(
-        aggr_client.time,
-        "sleep",
-        lambda delay: sleeps.append(float(delay)),
-    )
+    monkeypatch.setattr(aggr_client.httpx, "Client", lambda **_k: _Client(gzipped))
+    with pytest.raises(ValueError, match="unsupported content encoding"):
+        client.fetch(
+            policy=BTC_POLICY, from_ms=FROM_MS, to_ms=TO_MS, timeframe_ms=60_000
+        )
 
-    client = aggr_client.AggrHistoricalClient(
-        max_attempts=2,
-        initial_backoff_seconds=0.25,
-    )
 
-    start_ms = 1_800_000_000_000
-
-    response = client.fetch(
-        policy=BTC_POLICY,
-        from_ms=start_ms,
-        to_ms=start_ms + 5_000,
-    )
-
-    assert response.points == ()
-    assert fake.calls == 2
-    assert sleeps == pytest.approx([7.0])
+def test_retry_after_overflow_date_falls_back_cleanly() -> None:
+    assert aggr_client._retry_after_seconds("Fri, 31 Dec 9999 23:59:59 -0100") == 0.0

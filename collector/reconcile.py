@@ -1,230 +1,208 @@
-# collector/reconcile.py
-"""Remote hourly partition reconciliation.
-
-This module loads an existing manifest/data pair only when the manifest exists
-and both objects pass strict integrity validation. A missing manifest means the
-hour has no trusted published state.
-
-Reconciliation is local preparation only. It never uploads remote objects.
-Publication ordering remains the caller's responsibility.
-"""
+"""UTC-day partition reconciliation skipping unchanged Parquet and manifests."""
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
-from collections.abc import Iterable
 
 from collector.hf_store import HuggingFaceArchiveStore
 from collector.manifest import (
-    CoveredRange,
     PartitionManifest,
-    PartitionPolicyMismatchError,
+    TimeRange,
     build_partition_manifest,
+    observed_slot_ranges_from_bars,
     partition_manifest_path,
     read_partition_manifest,
     write_partition_manifest,
 )
-from collector.market_policy import MarketPolicy
-from collector.models import CanonicalMarketPoint
+from collector.market_policy import MarketPolicy, validate_interval_ms
+from collector.models import OhlcBar
 from collector.partition import (
-    HourlyPartition,
-    merge_partition_points,
+    merge_partition_bars,
     partition_data_path,
-    read_hourly_partition,
-    write_hourly_partition,
+    read_daily_partition,
+    require_day_start_ms,
+    write_daily_partition,
 )
 
 
 @dataclass(frozen=True, slots=True)
-class ReconciledHourlyPartition:
-    """One fully prepared local data/manifest publication pair."""
+class ReconciledDailyPartition:
+    """One reconciled UTC-day object pair (with skip flags for unchanged bytes)."""
 
-    partition: HourlyPartition
+    base: str
+    interval_ms: int
+    partition_start_ms: int
+    data_file: str
+    manifest_file: str
+    data_local_path: Path | None
+    manifest_local_path: Path | None
     manifest: PartitionManifest
-    manifest_local_path: Path
+    parquet_changed: bool
+    manifest_changed: bool
     existing_manifest_found: bool
-    replaced_incompatible_policy_era: bool
     existing_row_count: int
     incoming_row_count: int
     exact_duplicates_dropped: int
+    newest_observed_ts_s: int | None
 
 
 def _load_existing_remote_partition(
     store: HuggingFaceArchiveStore,
     *,
     policy: MarketPolicy,
+    interval_ms: int,
     partition_start_ms: int,
     remote_revision: str,
-    allow_policy_era_replacement: bool,
 ) -> tuple[
-    tuple[CanonicalMarketPoint, ...],
-    tuple[CoveredRange, ...],
+    tuple[OhlcBar, ...],
+    tuple[OhlcBar, ...],
+    tuple[TimeRange, ...],
     PartitionManifest | None,
-    bool,
 ]:
     manifest_file = partition_manifest_path(
-        policy.base,
-        partition_start_ms,
+        policy.base, interval_ms, partition_start_ms
     )
-
     manifest_object = store.download_optional(
         manifest_file,
         force_download=True,
         revision=remote_revision,
     )
-
     if manifest_object is None:
-        # An orphan Parquet file can remain after a prior data-first publication
-        # failed before its manifest upload. Without a manifest it advertises no
-        # trusted coverage and is deliberately not merged.
-        return (), (), None, False
+        return (), (), (), None
 
-    try:
-        manifest = read_partition_manifest(
-            manifest_object.local_path,
-            policy=policy,
-            partition_start_ms=partition_start_ms,
-        )
-    except PartitionPolicyMismatchError:
-        if not allow_policy_era_replacement:
-            raise
-
-        # This partition belongs to a deliberately activated later policy era.
-        # Never merge its old-policy rows into the new homogeneous partition.
-        # The new successful query becomes the complete trusted input for the
-        # replacement partition.
-        return (), (), None, True
-
+    manifest = read_partition_manifest(
+        manifest_object.local_path,
+        policy=policy,
+        interval_ms=interval_ms,
+        partition_start_ms=partition_start_ms,
+    )
     data_object = store.require_download(
         manifest.data_file,
         force_download=True,
         revision=remote_revision,
     )
-
     if data_object.sha256 != manifest.data_sha256:
         raise RuntimeError(
-            f"Existing remote SHA-256 mismatch for "
-            f"{manifest.data_file!r}: manifest={manifest.data_sha256}, "
-            f"remote={data_object.sha256}"
+            f"Existing remote SHA-256 mismatch for {manifest.data_file!r}: "
+            f"manifest={manifest.data_sha256}, remote={data_object.sha256}"
         )
 
-    existing_points = read_hourly_partition(
+    raw_bars = read_daily_partition(
         data_object.local_path,
         policy=policy,
+        interval_ms=interval_ms,
         partition_start_ms=partition_start_ms,
         expected_row_count=manifest.row_count,
     )
+    actual_observed = observed_slot_ranges_from_bars(raw_bars, interval_ms=interval_ms)
+    if actual_observed != manifest.observed_slot_ranges:
+        raise ValueError(
+            f"Existing manifest observed_slot_ranges disagrees with Parquet "
+            f"for {manifest.data_file!r}"
+        )
 
-    # Existing rows are trusted only under the provenance of the
-    # existing immutable manifest. A later successful sparse or empty
-    # refetch must not retroactively authenticate an older row.
-    trusted_existing_points = tuple(
-        point
-        for point in existing_points
+    trusted_bars = tuple(
+        bar
+        for bar in raw_bars
         if any(
-            covered.start_ms
-            <= point.ts_utc_seconds * 1000
-            < covered.end_ms
+            covered.start_ms <= bar.ts_utc_seconds * 1_000 < covered.end_ms
             for covered in manifest.successful_query_ranges
         )
     )
-
-    return (
-        trusted_existing_points,
-        manifest.covered_ranges,
-        manifest,
-        False,
-    )
+    return raw_bars, trusted_bars, manifest.successful_query_ranges, manifest
 
 
-def reconcile_hourly_partition(
+def reconcile_daily_partition(
     store: HuggingFaceArchiveStore,
     staging_root: Path,
     *,
     policy: MarketPolicy,
+    interval_ms: int,
     partition_start_ms: int,
-    incoming_points: Iterable[CanonicalMarketPoint],
-    fetched_covered_ranges: Iterable[CoveredRange],
+    incoming_bars: Iterable[OhlcBar],
+    fetched_query_ranges: Iterable[TimeRange],
     remote_revision: str,
-    allow_policy_era_replacement: bool = False,
-) -> ReconciledHourlyPartition:
-    """Merge one incoming hourly slice with trusted remote archive state."""
+) -> ReconciledDailyPartition:
+    """Merge incoming bars with trusted archive state, skipping unchanged writes."""
+    interval = validate_interval_ms(interval_ms)
+    day_ms = require_day_start_ms(partition_start_ms)
+    incoming = tuple(incoming_bars)
 
-    incoming = tuple(incoming_points)
-
-    (
-        existing_points,
-        existing_coverage,
-        existing_manifest,
-        replaced_incompatible_policy_era,
-    ) = _load_existing_remote_partition(
-        store,
-        policy=policy,
-        partition_start_ms=partition_start_ms,
-        remote_revision=remote_revision,
-        allow_policy_era_replacement=(allow_policy_era_replacement),
+    raw_existing, trusted_existing, existing_queries, existing_manifest = (
+        _load_existing_remote_partition(
+            store,
+            policy=policy,
+            interval_ms=interval,
+            partition_start_ms=day_ms,
+            remote_revision=remote_revision,
+        )
     )
 
-    merged, duplicate_count = merge_partition_points(
-        existing_points,
+    merged, duplicates = merge_partition_bars(
+        trusted_existing,
         incoming,
-        policy=policy,
-        partition_start_ms=partition_start_ms,
-        # The incoming response has already passed complete strict parsing:
-        # duplicate keys inside that response either collapsed as exact
-        # duplicates or failed as conflicts. Therefore a differing incoming
-        # value for an older archived key is an authoritative refetch
-        # correction and should replace the prior archived value.
+        interval_ms=interval,
+        partition_start_ms=day_ms,
         replace_existing_conflicts=True,
     )
 
-    partition = write_hourly_partition(
-        staging_root,
-        policy=policy,
-        partition_start_ms=partition_start_ms,
-        points=merged,
-    )
+    data_file = partition_data_path(policy.base, interval, day_ms)
+    manifest_file = partition_manifest_path(policy.base, interval, day_ms)
+
+    if existing_manifest is not None and merged == raw_existing:
+        parquet_changed = False
+        data_local_path: Path | None = None
+        data_sha256 = existing_manifest.data_sha256
+    else:
+        parquet_changed = True
+        written = write_daily_partition(
+            staging_root,
+            policy=policy,
+            interval_ms=interval,
+            partition_start_ms=day_ms,
+            bars=merged,
+        )
+        data_local_path = written.local_path
+        data_sha256 = written.data_sha256
 
     manifest = build_partition_manifest(
-        partition,
         policy=policy,
-        covered_ranges=(
-            *existing_coverage,
-            *tuple(fetched_covered_ranges),
-        ),
+        interval_ms=interval,
+        partition_start_ms=day_ms,
+        data_sha256=data_sha256,
+        bars=merged,
+        successful_query_ranges=(*existing_queries, *tuple(fetched_query_ranges)),
     )
-
-    manifest_local_path = write_partition_manifest(
-        staging_root,
-        manifest,
-    )
-
-    expected_data_path = partition_data_path(
-        policy.base,
-        partition_start_ms,
-    )
-    expected_manifest_path = partition_manifest_path(
-        policy.base,
-        partition_start_ms,
-    )
-
-    if partition.data_file != expected_data_path:
-        raise RuntimeError("Prepared partition data path is inconsistent")
 
     if (
-        manifest_local_path.relative_to(staging_root).as_posix()
-        != expected_manifest_path
+        not parquet_changed
+        and existing_manifest is not None
+        and manifest.to_bytes() == existing_manifest.to_bytes()
     ):
-        raise RuntimeError("Prepared partition manifest path is inconsistent")
+        manifest_changed = False
+        manifest_local_path: Path | None = None
+    else:
+        manifest_changed = True
+        manifest_local_path = write_partition_manifest(staging_root, manifest)
+        if manifest_local_path.relative_to(staging_root).as_posix() != manifest_file:
+            raise RuntimeError("Prepared manifest path is inconsistent")
 
-    return ReconciledHourlyPartition(
-        partition=partition,
-        manifest=manifest,
+    return ReconciledDailyPartition(
+        base=policy.base,
+        interval_ms=interval,
+        partition_start_ms=day_ms,
+        data_file=data_file,
+        manifest_file=manifest_file,
+        data_local_path=data_local_path,
         manifest_local_path=manifest_local_path,
+        manifest=manifest,
+        parquet_changed=parquet_changed,
+        manifest_changed=manifest_changed,
         existing_manifest_found=existing_manifest is not None,
-        replaced_incompatible_policy_era=(replaced_incompatible_policy_era),
-        existing_row_count=len(existing_points),
+        existing_row_count=len(trusted_existing),
         incoming_row_count=len(incoming),
-        exact_duplicates_dropped=duplicate_count,
+        exact_duplicates_dropped=duplicates,
+        newest_observed_ts_s=merged[-1].ts_utc_seconds if merged else None,
     )
