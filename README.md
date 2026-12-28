@@ -114,9 +114,24 @@ python -m collector collect --timeframe all
 python -m collector dry-run --timeframe 1m --start "2026-08-12 13:00:00" --end "2026-08-12 13:05:00" --timezone "Asia/Tehran"
 ```
 
-Manual CLI endpoints are inclusive `[A, B]` and translate internally to
+anual CLI endpoints are inclusive `[A, B]` and translate internally to
 `[A, B + max(selected_interval_ms))`.
-
+## Local Configuration & Token Security
+Copy the example environment file and set a dedicated Hugging Face **write**
+token for local runs:
+```powershell
+Copy-Item .env.example .env
+```
+```dotenv
+AGGR_COLLECTOR_HF_TOKEN=hf_your_write_token
+```
+- Do not commit `.env` (it is git-ignored).
+- Never place the token in workflow YAML, repository variables, README, logs,
+  test fixtures, or screenshots.
+- GitHub Actions maps the `HF_TOKEN` secret to `AGGR_COLLECTOR_HF_TOKEN`; the
+  token is never printed.
+- Downstream desktop consumers should use a separate **read-only** token, not
+  this collector write token.
 ## First Run Checklist
 
 1. Create private HF dataset `maTayefi/smp-aggr-binance-ohlc`.
@@ -126,10 +141,23 @@ Manual CLI endpoints are inclusive `[A, B]` and translate internally to
 5. Dispatch `collect.yml` with `mode=collect`, `timeframe=all` and verify
    `ohlc/...`, `coverage/...`, and `health/status.json` appear in one commit.
 
+## Retention
+- Each timeframe keeps its own rolling retention (`90d` / `180d` / `365d`).
+- A UTC-day partition is eligible for deletion only when its **complete** day
+  ends at or before that timeframe's retention cutoff.
+- Only recognized collector-owned `ohlc/...` and `coverage/...` paths are
+  deleted; unrelated repository files and `health/status.json` are ignored.
+- Retention uses the remaining operation budget after additions/replacements
+  and the reserved `health/status.json` slot. Complete day-pairs are deleted
+  oldest-first; when more expired objects exist, later runs continue the
+  bounded cleanup. A lane that degraded in the current run is never pruned.
 ## Limitations
-
 - GitHub Actions schedules can be delayed or dropped; larger `15s`/`1m`
-  rolling windows improve recovery only while upstream AGGR still retains the
-  requested history.
-- Successful HTTP responses never prove complete market observation.
+rolling windows improve recovery only while upstream AGGR still retains the
+requested history. Already-expired observations cannot be reconstructed by a
+later run.
+- Scheduled and manual runs share one concurrency group and do not cancel an
+active publisher; the schedule is not a durable queue of every execution.
+- Successful HTTP responses never prove complete market observation. Empty
+responses are not certified zero activity.
 - No volume, trade counts, liquidations, or non-Binance markets are persisted.

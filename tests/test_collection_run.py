@@ -14,6 +14,13 @@ from collector.hf_store import AtomicCommitResult, RemoteObject, sha256_file
 from collector.market_policy import HEALTH_STATUS_PATH
 from collector.models import OhlcBar
 from collector.run import (
+    CollectionWindow,
+    _intersecting_day_starts,
+    _split_window_chunks,
+    _validate_addition_upper_bound,
+    rolling_collection_window,
+)
+from collector.run import (
     PartialCollectionError,
     plan_collection_publication,
     prepare_collection_run,
@@ -165,3 +172,114 @@ def test_partial_lane_failure_publishes_healthy_lanes_and_raises_degraded(
     assert health["lanes"]["BTC/5000"]["status"] == "degraded"
     assert health["lanes"]["ETH/60000"]["status"] == "ok"
     assert not any("/5000/" in p and "/BTC/" in p for p in store.commits[0]["additions"])
+
+
+@pytest.mark.parametrize(
+    ("interval_ms", "refetch_hours"),
+    [(5_000, 7), (15_000, 24), (60_000, 72)],
+)
+def test_rolling_window_per_tf_frontier_and_lag(
+    tmp_path: Path, interval_ms: int, refetch_hours: int
+) -> None:
+    settings = CollectorSettings(
+        _env_file=None, hf_token=SecretStr("t"), work_dir=tmp_path / "w"
+    )
+    now = datetime(2026, 8, 13, 12, 34, 47, tzinfo=timezone.utc)
+    window = rolling_collection_window(settings, interval_ms=interval_ms, now_utc=now)
+    now_ms = int(now.timestamp() * 1_000)
+    safe_ms = now_ms - settings.source_finalization_lag_seconds * 1_000
+    expected_to = safe_ms - (safe_ms % interval_ms)
+    assert window.to_ms == expected_to
+    assert window.to_ms % interval_ms == 0
+    assert window.from_ms == window.to_ms - refetch_hours * 3_600_000
+    assert window.from_ms % interval_ms == 0
+    assert window.to_ms <= now_ms - 60_000
+
+
+def test_split_window_chunks_covers_range_contiguously() -> None:
+    day = 1_786_492_800_000
+    window = CollectionWindow(from_ms=day, to_ms=day + 50 * 3_600_000)
+    chunks = _split_window_chunks(window, max_chunk_hours=24, interval_ms=5_000)
+    assert chunks[0].from_ms == day
+    assert chunks[-1].to_ms == window.to_ms
+    for left, right in zip(chunks, chunks[1:]):
+        assert left.to_ms == right.from_ms
+    for chunk in chunks:
+        assert 0 < chunk.duration_ms <= 24 * 3_600_000
+
+
+def test_intersecting_day_starts_spans_partial_days() -> None:
+    day = 1_786_492_800_000
+    window = CollectionWindow(
+        from_ms=day + 3_600_000, to_ms=day + 86_400_000 + 3_600_000
+    )
+    assert _intersecting_day_starts(window, 60_000) == (day, day + 86_400_000)
+
+
+def test_validate_addition_upper_bound_reserves_health_slot() -> None:
+    day = 1_786_492_800_000
+    too_big = CollectionWindow(from_ms=day, to_ms=day + 250 * 86_400_000)
+    with pytest.raises(ValueError, match="exceeding limit"):
+        _validate_addition_upper_bound({("BTC", 60_000): too_big}, commit_limit=500)
+    fits = CollectionWindow(from_ms=day, to_ms=day + 249 * 86_400_000)
+    _validate_addition_upper_bound({("BTC", 60_000): fits}, commit_limit=500)
+
+
+def test_oversized_manual_window_rejected_before_any_io(tmp_path: Path) -> None:
+    settings = CollectorSettings(
+        _env_file=None, hf_token=SecretStr("t"), work_dir=tmp_path / "w"
+    )
+
+    class _NoIOStore:
+        def current_revision(self):
+            raise AssertionError("revision discovery must not run")
+
+        def download_optional(self, *a, **k):
+            raise AssertionError("download must not run")
+
+        def list_files(self, *a, **k):
+            raise AssertionError("listing must not run")
+
+    class _NoIOClient:
+        def poll_session(self):
+            raise AssertionError("fetch must not run")
+
+        def fetch(self, **k):
+            raise AssertionError("fetch must not run")
+
+    day = 1_786_492_800_000
+    window = CollectionWindow(from_ms=day, to_ms=day + 300 * 86_400_000)
+    with pytest.raises(ValueError, match="exceeding limit"):
+        prepare_collection_run(
+            settings,
+            client=_NoIOClient(),
+            store=_NoIOStore(),
+            bases=("BTC",),
+            intervals_ms=(60_000,),
+            window_override=window,
+        )
+
+
+def test_degraded_lane_recovery_marks_health_ok(tmp_path: Path) -> None:
+    settings = CollectorSettings(
+        _env_file=None, hf_token=SecretStr("t"), work_dir=tmp_path / "work"
+    )
+    store = _MemoryStore(tmp_path, settings)
+    now = datetime(2026, 8, 12, 12, 0, 0, tzinfo=timezone.utc)
+    failing = _StubClient(fail_lanes={("BTC", 5_000)})
+    prepared1 = prepare_collection_run(settings, client=failing, store=store, now_utc=now)
+    with pytest.raises(PartialCollectionError):
+        publish_collection_run(store, prepared1)
+    health1 = json.loads((store.remote_root / HEALTH_STATUS_PATH).read_text())
+    assert health1["lanes"]["BTC/5000"]["status"] == "degraded"
+
+    healthy = _StubClient()
+    prepared2 = prepare_collection_run(settings, client=healthy, store=store, now_utc=now)
+    plan2 = plan_collection_publication(store, prepared2)
+    assert plan2.health_updated is True
+    pub2 = publish_collection_run(store, prepared2, plan=plan2)
+    assert pub2.outcome == "ok"
+    health2 = json.loads((store.remote_root / HEALTH_STATUS_PATH).read_text())
+    assert health2["lanes"]["BTC/5000"]["status"] in {"ok", "noop_unchanged"}
+    assert health2["lanes"]["BTC/5000"]["last_error"] is None
+    assert health2["lanes"]["BTC/5000"]["last_successful_query_end_utc"] is not None

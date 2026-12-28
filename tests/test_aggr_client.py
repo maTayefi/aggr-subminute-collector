@@ -278,3 +278,38 @@ def test_exhausted_decode_retries_chain_only_the_diagnostic(
     assert cause.__traceback__ is None
     assert cause.__context__ is None
     assert cause.__cause__ is None
+
+
+@pytest.mark.parametrize("status_code", [408, 425, 429, 500, 503])
+def test_retryable_http_status_honors_retry_after(monkeypatch, status_code: int) -> None:
+    calls = []
+    sleeps: list[float] = []
+
+    def respond(request):
+        calls.append(request)
+        if len(calls) == 1:
+            return httpx.Response(status_code, headers={"Retry-After": "7"})
+        return httpx.Response(
+            200, json={"format": "point", "columns": {}, "results": []}
+        )
+
+    transport = httpx.MockTransport(respond)
+    client = aggr_client.AggrHistoricalClient(
+        max_attempts=2, initial_backoff_seconds=0.25
+    )
+    monkeypatch.setattr(client, "_new_client", lambda: httpx.Client(transport=transport))
+    monkeypatch.setattr(aggr_client.time, "sleep", sleeps.append)
+    response = client.fetch(
+        policy=BTC_POLICY, from_ms=FROM_MS, to_ms=TO_MS, timeframe_ms=60_000
+    )
+    assert response.bars == ()
+    assert len(calls) == 2
+    assert sleeps == [7.0]
+
+
+def test_retry_after_seconds_numeric_date_and_invalid() -> None:
+    assert aggr_client._retry_after_seconds("7") == 7.0
+    assert aggr_client._retry_after_seconds("") == 0.0
+    assert aggr_client._retry_after_seconds("not-a-delay") == 0.0
+    assert aggr_client._retry_after_seconds("nan") == 0.0
+    assert aggr_client._retry_after_seconds("-5") == 0.0

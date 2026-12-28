@@ -16,6 +16,7 @@ from collector.manifest import (
 from collector.market_policy import BTC_POLICY, PARTITION_MANIFEST_SCHEMA
 from collector.partition import write_daily_partition
 from tests.test_partition import DAY_START_MS, _bar
+from collector.manifest import normalize_time_ranges
 
 
 def test_manifest_tracks_query_and_observed_slots_separately(tmp_path: Path) -> None:
@@ -70,3 +71,31 @@ def test_manifest_tracks_query_and_observed_slots_separately(tmp_path: Path) -> 
     assert observed_slot_ranges_from_bars((_bar(0), _bar(60)), interval_ms=60_000) == (
         TimeRange(DAY_START_MS, DAY_START_MS + 120_000),
     )
+
+
+def test_normalize_time_ranges_clips_sorts_and_merges() -> None:
+    day = DAY_START_MS
+    day_end = day + 86_400_000
+    merged = normalize_time_ranges(
+        [
+            TimeRange(day + 120_000, day + 180_000),
+            TimeRange(day, day + 60_000),
+            TimeRange(day + 60_000, day + 120_000),
+        ],
+        interval_ms=60_000,
+        partition_start_ms=day,
+        partition_end_ms=day_end,
+    )
+    assert merged == (TimeRange(day, day + 180_000),)
+    clipped = normalize_time_ranges(
+        [TimeRange(day + 86_340_000, day_end + 60_000)],
+        interval_ms=60_000,
+        partition_start_ms=day,
+        partition_end_ms=day_end,
+    )
+    assert clipped == (TimeRange(day + 86_340_000, day_end),)
+
+
+def test_observed_slot_ranges_rejects_unsorted_bars() -> None:
+    with pytest.raises(ValueError, match="sorted and unique"):
+        observed_slot_ranges_from_bars((_bar(120), _bar(0)), interval_ms=60_000)
