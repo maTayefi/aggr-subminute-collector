@@ -283,3 +283,68 @@ def test_degraded_lane_recovery_marks_health_ok(tmp_path: Path) -> None:
     assert health2["lanes"]["BTC/5000"]["status"] in {"ok", "noop_unchanged"}
     assert health2["lanes"]["BTC/5000"]["last_error"] is None
     assert health2["lanes"]["BTC/5000"]["last_successful_query_end_utc"] is not None
+
+
+def test_naive_clock_and_empty_lane_selection_are_refused_before_io(
+    tmp_path: Path,
+) -> None:
+    """Both guards must fire before any client/store attribute is touched."""
+    settings = CollectorSettings(
+        _env_file=None,
+        hf_token=SecretStr("t"),
+        work_dir=tmp_path / "w",
+    )
+    with pytest.raises(ValueError, match="timezone-aware"):
+        rolling_collection_window(
+            settings,
+            interval_ms=60_000,
+            now_utc=datetime(2026, 8, 13, 12, 0, 0),
+        )
+    for kwargs in ({"bases": ()}, {"intervals_ms": ()}):
+        with pytest.raises(ValueError, match="At least one base and one timeframe"):
+            prepare_collection_run(
+                settings, client=object(), store=object(), **kwargs
+            )
+
+
+def test_chunk_budget_guard_and_utc_day_grouping_and_clipping() -> None:
+    """`_bars_by_day` and `_query_range_for_day` decide which partition each
+    observation lands in and what provenance that day receives."""
+    from collector.manifest import TimeRange
+    from collector.market_policy import DAY_MS
+    from collector.run import _bars_by_day, _query_range_for_day
+
+    day = 1_786_492_800_000
+    day_s = day // 1_000
+    window = CollectionWindow(from_ms=day, to_ms=day + 3_600_000)
+    for bad_hours in (0, -1):
+        with pytest.raises(ValueError, match="aligned to interval_ms"):
+            _split_window_chunks(
+                window, max_chunk_hours=bad_hours, interval_ms=60_000
+            )
+
+    bars = (
+        OhlcBar(day_s, 100.0, 101.0, 99.0, 100.0),
+        OhlcBar(day_s + 60, 100.0, 101.0, 99.0, 100.0),
+        OhlcBar(day_s + DAY_MS // 1_000, 100.0, 101.0, 99.0, 100.0),
+    )
+    grouped = _bars_by_day(bars)
+    assert tuple(grouped) == (day, day + DAY_MS)
+    assert [b.ts_utc_seconds for b in grouped[day]] == [day_s, day_s + 60]
+    assert len(grouped[day + DAY_MS]) == 1
+    assert _bars_by_day(()) == {}
+
+    assert _query_range_for_day(window, day) == (
+        TimeRange(day, day + 3_600_000),
+    )
+    assert _query_range_for_day(window, day + DAY_MS) == ()
+    straddling = CollectionWindow(
+        from_ms=day + DAY_MS - 3_600_000,
+        to_ms=day + DAY_MS + 3_600_000,
+    )
+    assert _query_range_for_day(straddling, day) == (
+        TimeRange(day + DAY_MS - 3_600_000, day + DAY_MS),
+    )
+    assert _query_range_for_day(straddling, day + DAY_MS) == (
+        TimeRange(day + DAY_MS, day + DAY_MS + 3_600_000),
+    )

@@ -1100,3 +1100,130 @@ def test_local_download_staging_preserves_primary_failure_and_can_retry(
     # These tests exercise local staging only. No remote API mutation
     # or repository discovery should be needed.
     assert api.mock_calls == []
+
+def test_hf_read_transient_classifier_and_bounded_exception_chain() -> None:
+    """Retry safety depends on this classifier: confirmed absence and
+    repository/auth failures must never be retried, wrapped transport
+    failures must be, and a cyclic/bounded chain must always terminate."""
+    from huggingface_hub.utils import (
+        EntryNotFoundError,
+        HfHubHTTPError,
+        RepositoryNotFoundError,
+    )
+
+    from collector.hf_store import (
+        _exception_chain,
+        _hf_read_error_is_transient,
+        _hf_retry_after_seconds,
+    )
+
+    request = httpx.Request("GET", "https://example.invalid/archive")
+
+    def hub_error(cls, message: str, status: int):
+        # huggingface_hub v1 requires a keyword-only ``response`` on
+        # HfHubHTTPError subclasses; older releases accepted a bare message.
+        response = httpx.Response(status, request=request)
+        try:
+            return cls(message, response=response)
+        except TypeError:
+            return cls(message)
+
+    assert (
+        _hf_read_error_is_transient(
+            hub_error(RepositoryNotFoundError, "no repo", 404)
+        )
+        is False
+    )
+    absent = hub_error(EntryNotFoundError, "no object", 404)
+    assert _hf_read_error_is_transient(absent) is False
+    # Confirmed absence must win over a transient cause deeper in the chain.
+    absent.__cause__ = httpx.ReadTimeout("synthetic wrapped transport timeout")
+    assert _hf_read_error_is_transient(absent) is False
+    assert _hf_read_error_is_transient(ValueError("semantic failure")) is False
+
+    wrapper = ValueError("Force download failed due to the above error.")
+    wrapper.__cause__ = httpx.ReadTimeout("synthetic transport timeout")
+    assert _hf_read_error_is_transient(wrapper) is True
+
+    forbidden = hub_error(HfHubHTTPError, "forbidden", 403)
+    limited = hub_error(HfHubHTTPError, "rate limited", 429)
+    assert _hf_read_error_is_transient(forbidden) is False
+    assert _hf_read_error_is_transient(limited) is True
+
+    # A cause cycle must not loop forever, and must not invent a delay.
+    a = ValueError("a")
+    b = ValueError("b")
+    a.__cause__ = b
+    b.__cause__ = a
+    assert len(_exception_chain(a)) == 2
+    assert _hf_read_error_is_transient(a) is False
+    assert _hf_retry_after_seconds(a) == 0.0
+
+    head = ValueError("0")
+    current = head
+    for index in range(1, 25):
+        nxt = ValueError(str(index))
+        current.__cause__ = nxt
+        current = nxt
+    assert len(_exception_chain(head)) == 16
+
+
+def test_atomic_commit_admission_guards_run_before_any_remote_call(
+    tmp_path: Path,
+) -> None:
+    """Every guard here must fire before create_commit(); a partially
+    validated commit is exactly the failure the parent guard cannot undo."""
+    remote_root = tmp_path / "remote"
+    remote_root.mkdir()
+    api = _FakeApi(remote_root)
+    store = HuggingFaceArchiveStore(_settings(tmp_path), api=api)
+    source = tmp_path / "object.bin"
+    source.write_bytes(b"deterministic object")
+
+    with pytest.raises(ValueError, match="parent_revision must be non-empty"):
+        store.commit_atomic(
+            {"coverage/BTC/5000/a.json": source},
+            [],
+            parent_revision="  ",
+            commit_message="fixture",
+        )
+    with pytest.raises(ValueError, match="commit_message must be non-empty"):
+        store.commit_atomic(
+            {"coverage/BTC/5000/a.json": source},
+            [],
+            parent_revision=api.base_revision,
+            commit_message="   ",
+        )
+    with pytest.raises(FileNotFoundError):
+        store.commit_atomic(
+            {"coverage/BTC/5000/a.json": tmp_path / "absent.bin"},
+            [],
+            parent_revision=api.base_revision,
+            commit_message="fixture",
+        )
+    # Two raw spellings of one repository path are a duplicate add, not two
+    # operations; the second would silently win inside one commit.
+    with pytest.raises(ValueError, match="duplicate add path"):
+        store.commit_atomic(
+            {
+                "coverage/BTC/5000/a.json": source,
+                "./coverage/BTC/5000/a.json": source,
+            },
+            [],
+            parent_revision=api.base_revision,
+            commit_message="fixture",
+        )
+    assert api.create_commit_calls == []
+
+    limited = HuggingFaceArchiveStore(
+        _settings(tmp_path).model_copy(update={"hf_commit_operation_limit": 2}),
+        api=api,
+    )
+    with pytest.raises(ValueError, match="at most 2"):
+        limited.commit_atomic(
+            {f"coverage/BTC/5000/{name}.json": source for name in "abc"},
+            [],
+            parent_revision=api.base_revision,
+            commit_message="fixture",
+        )
+    assert api.create_commit_calls == []

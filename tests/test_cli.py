@@ -60,3 +60,73 @@ def test_manual_alignment_and_retention_guards(tmp_path) -> None:
     )
     window = _window_from_args(ok_args, settings, (5_000, 15_000, 60_000))
     assert window is not None and window.duration_ms == 120_000
+
+
+def test_manual_endpoints_must_be_paired_and_single_bar_window_is_inclusive(
+    tmp_path,
+) -> None:
+    settings = CollectorSettings(
+        _env_file=None,
+        hf_token=SecretStr("t"),
+        work_dir=tmp_path / "w",
+    )
+    unpaired = argparse.Namespace(
+        start="2026-08-12 13:00:00", end="", timezone="UTC"
+    )
+    with pytest.raises(ValueError, match="supplied together"):
+        _window_from_args(unpaired, settings, (60_000,))
+    neither = argparse.Namespace(start="", end="", timezone="UTC")
+    assert _window_from_args(neither, settings, (60_000,)) is None
+
+    # Inclusive [A, A] is exactly one grid bar, not an empty range.
+    single = inclusive_collection_window(
+        "2026-08-12 13:00:00",
+        "2026-08-12 13:00:00",
+        tz_name="UTC",
+        interval_ms=60_000,
+    )
+    assert single.duration_ms == 60_000
+    assert single.from_ms % 60_000 == 0
+    with pytest.raises(ValueError, match="Inclusive end must be >="):
+        inclusive_collection_window(
+            "2026-08-12 13:01:00",
+            "2026-08-12 13:00:00",
+            tz_name="UTC",
+            interval_ms=60_000,
+        )
+
+
+def test_manual_local_time_rejects_dst_gap_ambiguity_and_unknown_zone() -> None:
+    """A silent fold choice would move the requested window by an hour."""
+    with pytest.raises(ValueError, match="does not exist"):
+        inclusive_collection_window(
+            "2026-03-08 02:30:00",
+            "2026-03-08 03:30:00",
+            tz_name="America/New_York",
+            interval_ms=60_000,
+        )
+    with pytest.raises(ValueError, match="ambiguous"):
+        inclusive_collection_window(
+            "2026-11-01 01:30:00",
+            "2026-11-01 03:00:00",
+            tz_name="America/New_York",
+            interval_ms=60_000,
+        )
+    with pytest.raises(ValueError, match="Invalid IANA timezone"):
+        inclusive_collection_window(
+            "2026-01-15 12:00:00",
+            "2026-01-15 13:00:00",
+            tz_name="Not/AZone",
+            interval_ms=60_000,
+        )
+    unambiguous = inclusive_collection_window(
+        "2026-01-15 12:00:00",
+        "2026-01-15 13:00:00",
+        tz_name="America/New_York",
+        interval_ms=60_000,
+    )
+    assert unambiguous.from_ms == int(
+        datetime(2026, 1, 15, 17, 0, 0, tzinfo=timezone.utc).timestamp() * 1_000
+    )
+    assert unambiguous.from_ms % 60_000 == 0
+    assert unambiguous.duration_ms == 3_600_000 + 60_000

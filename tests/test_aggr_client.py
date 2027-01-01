@@ -313,3 +313,128 @@ def test_retry_after_seconds_numeric_date_and_invalid() -> None:
     assert aggr_client._retry_after_seconds("not-a-delay") == 0.0
     assert aggr_client._retry_after_seconds("nan") == 0.0
     assert aggr_client._retry_after_seconds("-5") == 0.0
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"timeout_seconds": 0.0},
+        {"timeout_seconds": -1.0},
+        {"timeout_seconds": float("nan")},
+        {"timeout_seconds": float("inf")},
+        {"max_attempts": True},
+        {"max_attempts": 0},
+        {"max_attempts": -1},
+        {"initial_backoff_seconds": 0.0},
+        {"initial_backoff_seconds": float("nan")},
+        {"max_response_bytes": True},
+        {"max_response_bytes": 512},
+    ],
+)
+def test_client_constructor_rejects_unsafe_transport_settings(kwargs: dict) -> None:
+    with pytest.raises(ValueError):
+        aggr_client.AggrHistoricalClient(**kwargs)
+
+
+def test_poll_session_is_exclusive_and_reusable() -> None:
+    """One worker-owned HTTP client per poll; nesting must fail before any
+    second client is opened, and a completed session must be reusable."""
+    client = aggr_client.AggrHistoricalClient()
+    with client.poll_session():
+        assert client._session_client is not None
+        with pytest.raises(RuntimeError, match="already active"):
+            with client.poll_session():
+                pass
+    assert client._session_client is None
+    with client.poll_session():
+        assert client._session_client is not None
+    assert client._session_client is None
+
+
+def test_empty_results_still_validate_declared_columns() -> None:
+    """An empty response is not a free pass: a declared column map must
+    still be complete and injective, or the next non-empty page breaks."""
+    with pytest.raises(ValueError, match="missing required columns"):
+        parse_aggr_historical_payload(
+            {"format": "point", "columns": {"time": 0}, "results": []},
+            policy=BTC_POLICY,
+            from_ms=FROM_MS,
+            to_ms=TO_MS,
+            timeframe_ms=60_000,
+        )
+    cols = {"time": 0, "market": 1, "open": 2, "high": 3, "low": 4, "close": 5}
+    with pytest.raises(ValueError, match="same index"):
+        parse_aggr_historical_payload(
+            {
+                "format": "point",
+                "columns": {**cols, "open": cols["close"]},
+                "results": [],
+            },
+            policy=BTC_POLICY,
+            from_ms=FROM_MS,
+            to_ms=TO_MS,
+            timeframe_ms=60_000,
+        )
+    empty = parse_aggr_historical_payload(
+        {"format": "point", "columns": {}, "results": []},
+        policy=BTC_POLICY,
+        from_ms=FROM_MS,
+        to_ms=TO_MS,
+        timeframe_ms=60_000,
+    )
+    assert empty.bars == ()
+    assert empty.source_row_count == 0
+    assert (empty.request_from_ms, empty.request_to_ms) == (FROM_MS, TO_MS)
+
+
+def _liq_row(**overrides) -> list:
+    row = [
+        1_786_560_600,
+        None,
+        None,
+        None,
+        None,
+        250.0,
+        None,
+        0.0,
+        "BINANCE_FUTURES:btcusdt",
+        None,
+        None,
+        None,
+    ]
+    for index, value in overrides.items():
+        row[int(index[1:])] = value
+    return row
+
+
+@pytest.mark.parametrize(
+    ("row", "message"),
+    [
+        (_liq_row(i5=None, i7=None), "all trade and liquidation fields are null"),
+        (_liq_row(i1=2), "fully present or fully null"),
+        (_liq_row(i5=0.0, i7=0.0), "requires positive liquidation activity"),
+        (_liq_row(i1=0, i3=0, i10=1.0, i11=0.0), "ordinary trade activity"),
+    ],
+)
+def test_liquidation_only_row_consistency_is_enforced(row, message) -> None:
+    with pytest.raises(ValueError, match=message):
+        parse_aggr_historical_payload(
+            _full_payload([row]),
+            policy=BTC_POLICY,
+            from_ms=FROM_MS,
+            to_ms=TO_MS,
+            timeframe_ms=15_000,
+        )
+
+
+def test_null_ohlc_without_liquidation_columns_cannot_be_validated() -> None:
+    with pytest.raises(ValueError, match="cannot be validated without columns"):
+        parse_aggr_historical_payload(
+            _ohlc_only_payload(
+                [[1_786_560_600, "BINANCE_FUTURES:btcusdt", None, None, None, None]]
+            ),
+            policy=BTC_POLICY,
+            from_ms=FROM_MS,
+            to_ms=TO_MS,
+            timeframe_ms=60_000,
+        )

@@ -99,7 +99,103 @@ def test_retention_rejects_invalid_cutoff_and_budget() -> None:
 
 
 def test_archive_object_identity_rejects_invalid_paths() -> None:
-    assert archive_object_identity("ohlc/BTC/5000/2026/13/40.parquet") is None
-    assert archive_object_identity("ohlc/BTC/10000/2026/08/12.parquet") is None
-    assert archive_object_identity("coverage/ETH/60000/2026/08/12.parquet") is None
+    assert archive_object_identity("ohlc/BTC/5000/2026-13-40.parquet") is None
+    assert archive_object_identity("ohlc/BTC/10000/2026-08-12.parquet") is None
+    assert archive_object_identity("coverage/ETH/60000/2026-08-12.parquet") is None
     assert archive_object_identity("README.md") is None
+
+
+def test_retention_never_plans_protected_paths_or_health_status() -> None:
+    """A path being re-added in the same commit must never also be deleted."""
+    from collector.manifest import partition_manifest_path
+    from collector.partition import partition_data_path
+
+    day_ms = _day_ms(2026, 8, 1)
+    parquet = partition_data_path("BTC", 5_000, day_ms)
+    manifest = partition_manifest_path("BTC", 5_000, day_ms)
+    # Non-vacuity: retention must recognize the paths the writers produce.
+    assert archive_object_identity(parquet) == (day_ms, "BTC", 5_000)
+    assert archive_object_identity(manifest) == (day_ms, "BTC", 5_000)
+
+    files = (
+        parquet,
+        manifest,
+        partition_data_path("BTC", 60_000, day_ms),
+        partition_manifest_path("BTC", 60_000, day_ms),
+        partition_data_path("ETH", 5_000, day_ms),
+        partition_manifest_path("ETH", 5_000, day_ms),
+        "health/status.json",
+        "README.md",
+    )
+    # The complete 08-01 day ends exactly at the 5s cutoff; 1m is still live.
+    cutoffs = {5_000: _day_ms(2026, 8, 2), 60_000: _day_ms(2026, 8, 1)}
+    lanes = (("BTC", 5_000), ("BTC", 60_000))
+
+    baseline = plan_retention_deletions(
+        files,
+        cutoff_ms_by_interval=cutoffs,
+        eligible_lanes=lanes,
+        max_deletions=10,
+    )
+    assert baseline == (manifest, parquet)
+    assert "health/status.json" not in baseline
+    assert "README.md" not in baseline
+
+    partial = plan_retention_deletions(
+        files,
+        cutoff_ms_by_interval=cutoffs,
+        eligible_lanes=lanes,
+        protected_paths=(parquet, "health/status.json"),
+        max_deletions=10,
+    )
+    assert parquet not in partial
+    assert "health/status.json" not in partial
+    # Protection may be path-level or whole-partition; either is acceptable,
+    # but the protected data object must never be scheduled for deletion.
+    assert set(partial) <= {manifest}
+
+    assert (
+        plan_retention_deletions(
+            files,
+            cutoff_ms_by_interval=cutoffs,
+            eligible_lanes=lanes,
+            protected_paths=files,
+            max_deletions=10,
+        )
+        == ()
+    )
+
+
+def test_retention_with_no_eligible_lanes_plans_nothing() -> None:
+    """An empty eligible set (every lane degraded) is not the same as None."""
+    from collector.manifest import partition_manifest_path
+    from collector.partition import partition_data_path
+
+    day_ms = _day_ms(2026, 8, 1)
+    parquet = partition_data_path("BTC", 5_000, day_ms)
+    manifest = partition_manifest_path("BTC", 5_000, day_ms)
+    assert archive_object_identity(parquet) is not None
+    files = (parquet, manifest)
+    cutoffs = {5_000: _day_ms(2026, 8, 2)}
+
+    assert (
+        plan_retention_deletions(
+            files,
+            cutoff_ms_by_interval=cutoffs,
+            eligible_lanes=(),
+            max_deletions=10,
+        )
+        == ()
+    )
+    assert plan_retention_deletions(
+        files,
+        cutoff_ms_by_interval=cutoffs,
+        eligible_lanes=(("BTC", 5_000),),
+        max_deletions=10,
+    ) == (manifest, parquet)
+    # Omitting the filter entirely means "all lanes", not "no lanes".
+    assert plan_retention_deletions(
+        files,
+        cutoff_ms_by_interval=cutoffs,
+        max_deletions=10,
+    ) == (manifest, parquet)
