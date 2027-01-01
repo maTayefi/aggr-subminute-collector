@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import ExitStack
 from datetime import datetime, timezone
 import json
 import logging
@@ -31,6 +32,7 @@ from collector.run import (
     publish_collection_run,
     rolling_collection_window,
 )
+from collector.work_lock import CollectorWorkDirBusyError, lock_work_dir
 
 log = logging.getLogger(__name__)
 _MANUAL_DATETIME_FORMAT = "%Y-%m-%d %H:%M:%S"
@@ -244,12 +246,14 @@ def main(argv: list[str] | None = None) -> int:
         level=getattr(logging, str(args.log_level).upper(), logging.INFO),
         format="%(asctime)s | %(levelname)-7s | %(name)s | %(message)s",
     )
+    run_scope = ExitStack()
     try:
         settings = CollectorSettings()
         bases = _resolve_bases(args.base)
         intervals_ms = _resolve_intervals(args.timeframe)
         window = _window_from_args(args, settings, intervals_ms)
 
+        run_scope.enter_context(lock_work_dir(settings.resolved_work_dir))
         store = HuggingFaceArchiveStore(settings)
         client = _build_client(settings)
 
@@ -322,10 +326,15 @@ def main(argv: list[str] | None = None) -> int:
     except KeyboardInterrupt:
         log.warning("Collector interrupted")
         return 130
+    except CollectorWorkDirBusyError as exc:
+        print(f"collector busy: {exc}", file=sys.stderr)
+        return 1
     except Exception as exc:  # noqa: BLE001
         log.exception("Collector failed")
         print(f"collector failed: {exc}", file=sys.stderr)
         return 1
+    finally:
+        run_scope.close()
 
 
 if __name__ == "__main__":

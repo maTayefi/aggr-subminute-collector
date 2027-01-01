@@ -114,8 +114,18 @@ python -m collector collect --timeframe all
 python -m collector dry-run --timeframe 1m --start "2026-08-12 13:00:00" --end "2026-08-12 13:05:00" --timezone "Asia/Tehran"
 ```
 
-anual CLI endpoints are inclusive `[A, B]` and translate internally to
+Manual CLI endpoints are inclusive `[A, B]` and translate internally to
 `[A, B + max(selected_interval_ms))`.
+
+`collect` and `dry-run` take the same local process lock for the resolved
+`AGGR_COLLECTOR_WORK_DIR`. A second run using that directory exits before
+opening the HF store or touching staging. The `.collector-run.lock` file may
+remain after a run; its presence alone does not mean the directory is busy.
+Use distinct local work directories for independent runs. The local lock
+does not coordinate different hosts and does not replace the parent-guarded
+HF commit. Direct library callers sharing a work directory must coordinate
+their own access.
+
 ## Local Configuration & Token Security
 Copy the example environment file and set a dedicated Hugging Face **write**
 token for local runs:
