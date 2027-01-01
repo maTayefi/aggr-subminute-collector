@@ -118,7 +118,7 @@ def _hf_retry_after_seconds(exc: BaseException) -> float:
 
         try:
             retry_at = parsedate_to_datetime(text)
-        except TypeError, ValueError, OverflowError:
+        except (TypeError, ValueError):
             continue
 
         if retry_at.tzinfo is None or retry_at.utcoffset() is None:
@@ -185,7 +185,7 @@ def _hf_read_error_is_transient(
 
             try:
                 status = int(status_code)
-            except TypeError, ValueError:
+            except (TypeError, ValueError):
                 status = 0
 
             if status in _TRANSIENT_HF_HTTP_STATUS_CODES or 500 <= status <= 599:
